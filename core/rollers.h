@@ -8,7 +8,7 @@
  *   note-on ──> pitch-drop envelope (whole oscillator) ──┐
  *                                                        v
  *   SUB   : sine / triangle / folded sine  ──────────────────────(clean)──┐
- *   UPPER : 2-4 detuned PolyBLEP saws with drift (REESE)                  │
+ *   UPPER : 2-4 detuned minBLEP saws with drift (REESE)                   │
  *           or PWM saw stack + attack pitch dip (HOOVER)                  ├─> blend ─> soft limit
  *           -> pitch-tracked high-pass (keeps the fundamental for the sub)│
  *           -> DRIVE (tanh) -> CRUNCH (sample-rate + bit reduction) ──────┘
@@ -17,11 +17,19 @@
  * stays clean so the low end holds up on a big system.
  *
  * Shared by the NTS-1 mkII unit (one mono voice) and the microKORG 2 unit
- * (one Rollers instance per voice). Self-contained (no SDK headers, no
- * tables), so it also builds on a desktop for testing (see test/render.cc).
+ * (one Rollers instance per voice). Self-contained (no SDK headers; one
+ * small generated table), so it also builds on a desktop for testing (see
+ * test/render.cc).
+ *
+ * Band-limiting: the saws are naive ramps and every jump gets a band-limited
+ * step (minBLEP) from a static 8-tap x 128-phase minimum-phase table made
+ * offline (tools/gen_minblep.py -> core/minblep_table.h), short so a wrap
+ * costs little on the microKORG 2. Folded harmonics stay near -95 dBc on a
+ * high C (2-point polyBLEP: about -41 dBc).
  */
 
 #include <stdint.h>
+#include "minblep_table.h"
 
 // Anonymous namespace: keeps DSP symbols internal so the unit only exports
 // the logue SDK callbacks (same as Korg's examples).
@@ -81,24 +89,17 @@ inline float softclip(float x) {
 }
 
 // Output limiter: transparent below 0.8, soft knee above, never exceeds 1
+// (test/alias.cc measures the oscillators with the limiter out of the way)
+#ifdef ROLLERS_TEST_NO_LIMIT
+#define ROLLERS_LIMIT(y) (y)
+#else
+#define ROLLERS_LIMIT(y) limit(y)
+#endif
 inline float limit(float x) {
   const float a = absf(x);
   if (a <= 0.8f) return x;
   const float s = 0.8f + 0.2f * softclip((a - 0.8f) * 5.f);
   return x < 0.f ? -s : s;
-}
-
-// PolyBLEP residual for a saw discontinuity (t: phase 0..1, dt: increment)
-inline float blep(float t, float dt) {
-  if (t < dt) {
-    t /= dt;
-    return t + t - t * t - 1.f;
-  }
-  if (t > 1.f - dt) {
-    t = (t - 1.f) / dt;
-    return t * t + t + t + 1.f;
-  }
-  return 0.f;
 }
 
 // PolyBLAMP residual for a slope discontinuity
@@ -114,8 +115,32 @@ inline float blamp(float t, float dt) {
   return 0.f;
 }
 
-// Band-limited saw, -1..1
-inline float saw(float t, float dt) { return 2.f * t - 1.f - blep(t, dt); }
+// Band-limited steps for the saws: a ring of the coming samples' corrections.
+// add(): a jump of d that happened `before` (0..1) samples ahead of the sample
+// `ahead` samples from now (0 = the one take() gives next); the jump's time is
+// rounded to the nearest of the table's 128 phases. take() once per sample.
+struct BlepRing {
+  static constexpr int kSize = 32;  // > taps + 1, a power of two
+  float acc[kSize];
+  int pos;
+  void clear() {
+    for (int i = 0; i < kSize; ++i) acc[i] = 0.f;
+    pos = 0;
+  }
+  inline void add(int ahead, float d, float before) {
+    int q = (int)(before * (float)kMinBlepPhases + 0.5f);  // nearest of 128 phases
+    q = q < 0 ? 0 : (q > kMinBlepPhases ? kMinBlepPhases : q);
+    const float *r = kMinBlep[q];
+    const int p = pos + ahead;
+    for (int k = 0; k < kMinBlepTaps; ++k) acc[(p + k) & (kSize - 1)] += d * r[k];
+  }
+  inline float take() {
+    const float v = acc[pos];
+    acc[pos] = 0.f;
+    pos = (pos + 1) & (kSize - 1);
+    return v;
+  }
+};
 
 // Band-limited triangle, -1..1 (corners at t = 0 and t = 0.5)
 inline float tri(float t, float dt) {
@@ -194,7 +219,10 @@ class Rollers {
       drift_a_[i] = rand11();
       drift_b_[i] = rand11();
       ratio_z_[i] = 1.f;
+      last_t2_[i] = -1.f;
+      pw_z_[i] = -1.f;
     }
+    blep_.clear();
     reset();
   }
 
@@ -326,16 +354,23 @@ class Rollers {
     d_ratio[3] = (ratio_t[3] - ratio[3]) * inv_frames;
 
     // Hoover PWM LFOs (one per voice, follows the drift rate). Slow, so the
-    // pulse widths are updated once per block.
+    // pulse widths are worked out once per block.
     const float pwm_hz = 0.25f + drift_hz * 0.5f;
+    // (ramped across the block: a width that steps each block is a small
+    // un-band-limited jump in the twin saw, about -84 dBc on a C4)
     float pw[kMaxVoices] = {0.5f, 0.5f, 0.5f, 0.5f};
+    float d_pw[kMaxVoices] = {0.f, 0.f, 0.f, 0.f};
     if (hoover) {
       for (int v = 0; v < nv; ++v) {
-        pw[v] = 0.5f + 0.38f * sin2pi(pw_ph_[v]);
+        const float pw_t = 0.5f + 0.38f * sin2pi(pw_ph_[v]);
+        pw[v] = pw_z_[v] < 0.f ? pw_t : pw_z_[v];
+        d_pw[v] = (pw_t - pw[v]) * inv_frames;
+        pw_z_[v] = pw_t;
         pw_ph_[v] += pwm_hz * (1.f + 0.31f * v) * frames * kInvSR;
         pw_ph_[v] -= (float)(int32_t)pw_ph_[v];
       }
     }
+    for (int v = hoover ? nv : 0; v < kMaxVoices; ++v) pw_z_[v] = -1.f;
 
     // Upper-band gain by voice count (keeps the level steady when it changes)
     const float upper_norm = hoover ? (nv == 2 ? 0.42f : (nv == 3 ? 0.34f : 0.29f))
@@ -388,6 +423,16 @@ class Rollers {
     float hacc = hold_acc_, hval = hold_val_;
     float ph[kMaxVoices];
     copy4(ph, ph_);
+    // the PWM twin saws' phase at the last sample (-1: not running, start fresh)
+    float last2[kMaxVoices];
+    for (int v = 0; v < kMaxVoices; ++v) {
+      float l = last_t2_[v];
+      if (hoover && v < nv && l < 0.f) l = wrap01(ph[v] + pw[v]);
+      last2[v] = (hoover && v < nv) ? l : -1.f;
+    }
+    // minBLEP steps lag the naive ramp by kMinBlepDelay samples: lower each
+    // saw by slope x delay so the DC stays where the polyBLEP saws had it
+    const float dc_k = 2.f * kMinBlepDelay;
 
     // Per-block drive and crunch settings (the wet amounts still ramp per sample)
     const float drv_g = 1.f + drive_t * 9.f;
@@ -448,19 +493,32 @@ class Rollers {
           ratio[v] += d_ratio[v];
           const float dt = clampf(wu * ratio[v], 1e-6f, 0.45f);
           const float t = ph[v];
-          float s = saw(t, dt);
+          float s = 2.f * t - 1.f - dc_k * dt;  // naive saw; its jumps go in blep_
+          float jump = -2.f;
           if (hoover) {
-            // PWM: saw minus a phase-shifted saw is a pulse; width wanders per voice
+            // PWM: saw minus a phase-shifted saw is a pulse; width wanders per voice.
+            // s + 0.5 (s - saw(t2)) = 1.5 saw(t) - 0.5 saw(t2)
+            pw[v] += d_pw[v];
             float t2 = t + pw[v];
             if (t2 >= 1.f) t2 -= 1.f;
-            const float pulse = s - saw(t2, dt);
-            s = s + 0.5f * pulse;
+            s += 0.5f * (s - (2.f * t2 - 1.f - dc_k * dt));
+            jump = -3.f;
+            // the twin's wraps, found against its last sample (pw steps
+            // between blocks, so it can also cross the edge backwards)
+            const float d2 = t2 - last2[v];
+            if (d2 < -0.5f) blep_.add(0, 1.f, t2 / (d2 + 1.f));
+            else if (d2 > 0.5f) blep_.add(0, -1.f, (1.f - t2) / (1.f - d2));
+            last2[v] = t2;
           }
           up += s;
           float tn = t + dt;
-          if (tn >= 1.f) tn -= 1.f;
+          if (tn >= 1.f) {
+            tn -= 1.f;
+            blep_.add(1, jump, tn / dt);  // wrapped before the next sample
+          }
           ph[v] = tn;
         }
+        up += blep_.take();
         up *= upper_norm;
 
         if (split) {
@@ -509,6 +567,8 @@ class Rollers {
         dcx = up;
         dcy = y;
         up = y;
+      } else {
+        blep_.take();  // (keep the ring moving: no stale steps when the saws return)
       }
 
       // ---------------- MIX ----------------
@@ -523,7 +583,7 @@ class Rollers {
         y = (0.8f * sub * sg + up * ug) * 0.6f;  // headroom: keep the sum out of the limiter
       }
       fade += d_fade;
-      out[i * stride] = limit(y) * fade * gain;
+      out[i * stride] = ROLLERS_LIMIT(y) * fade * gain;
     }
 
     // ---- store state ----
@@ -540,6 +600,7 @@ class Rollers {
     hold_acc_ = hacc;
     hold_val_ = hval;
     copy4(ph_, ph);
+    copy4(last_t2_, last2);
     copy4(ratio_z_, ratio_t);
     if (switching) {
       mode_ = want_mode_;
@@ -602,6 +663,9 @@ class Rollers {
   float sub_ph_;
   float old_ph_, xfade_;
   float ph_[kMaxVoices], pw_ph_[kMaxVoices];
+  float pw_z_[kMaxVoices];     // the PWM twins' offset at the end of the last block (-1: off)
+  float last_t2_[kMaxVoices];  // the PWM twin saws' phase at the last sample (-1: off)
+  rmath::BlepRing blep_;       // the saws' band-limited step corrections
   float drift_t_[kMaxVoices], drift_a_[kMaxVoices], drift_b_[kMaxVoices];
   float ratio_z_[kMaxVoices];
   float drop_env_, hoov_env_;

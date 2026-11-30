@@ -23,7 +23,7 @@ Needs microKORG 2 firmware **2.0.0 or later** (the version that added logue SDK 
 
 Rollers then appears at the end of the oscillator list. The microKORG 2 version is polyphonic: every voice has its own pitch drop and its own Reese drift.
 
-The microKORG 2 runs a **lean version of the engine** (`core/rollers_lean4.h`, since v1.1.0), because the full engine run once per voice was too heavy for the synth and crackled. It renders four voices at a time with NEON, works out the slow-moving maths once per audio buffer instead of every sample, and uses cheaper saws (DPW, as in Korg's own `vox`). Silent voices cost nothing. The controls and sound are the same; levels match the NTS-1 version within about 1.5 dB.
+The microKORG 2 runs a **lean version of the engine** (`core/rollers_lean4.h`, since v1.1.0), because the full engine run once per voice was too heavy for the synth and crackled. It renders four voices at a time with NEON, works out the slow-moving maths once per audio buffer instead of every sample, and finds the saws' wraps with a pass that skips from one wrap to the next instead of checking every sample. Silent voices cost nothing. The controls and sound are the same; levels match the NTS-1 version within about 1.5 dB.
 
 **`RLmeter.mk2unit`** (optional, also in each Release) is the same oscillator with its CPU load shown next to MODE, e.g. `S+RS 37%` (peak over the last half second; 100 % = out of time, crackles). Load it alongside Rollers if you hear crackles and want to know how close to the limit a patch is.
 
@@ -93,13 +93,13 @@ Start from the defaults (SUB+RS, Blend 560, Detune 410, 3 voices, Drop 20 %, Dri
 
 ## CPU
 
-Rollers uses no tables and allocates no memory. Expensive maths (detune, drift, drive/crunch settings, PWM widths, filter coefficients) runs once per block. The per-sample work is a handful of PolyBLEP saws and polynomial sines, plus one exp2 while a pitch drop is still falling.
+Rollers allocates no memory and uses one small table (`core/minblep_table.h`, 4 KB, generated offline by `tools/gen_minblep.py`). Expensive maths (detune, drift, drive/crunch settings, PWM widths, filter coefficients) runs once per block. The per-sample work is a handful of naive saws and polynomial sines, plus one exp2 while a pitch drop is still falling. Each saw wrap adds an 8-tap band-limited step.
 
 - **Desktop** (test harness, worst case: HOOVER, 4 voices, drop + drive + crunch): ~50 ns per sample, about 0.25 % of real time on the build machine.
 - **NTS-1 mkII** (Cortex-M7): this is an estimate, not a measurement. At a few hundred cycles per sample, it should sit well under 10 % of the CPU.
-- **microKORG 2** (Cortex-A7, up to 8 voices): the lean renderer measures about 275 instructions per sample for a group of four voices in the typical case (SUB+RS, 3 saws, drive on) and about 450 in the worst case (HOOVER, 4 saws, drive and crunch at max). That's desktop SSE2 counts; NEON needs fewer. Groups with no sounding voice are skipped. Korg doesn't publish the per-oscillator budget, so check with RLmeter. If a big chord still crackles, use fewer VOICES, a lighter mode, or fewer voices in the patch.
+- **microKORG 2** (Cortex-A7, up to 8 voices): the lean renderer measures about 275 instructions per sample for a group of four voices in the typical case (SUB+RS, 3 saws, drive on) and about 420 in the worst case (HOOVER, 4 saws, drive and crunch at max), on bass notes. The band-limited saws cost a little per wrap, so high notes cost more: a C6 to A6 chord measures about 320 (typical) and 540 (worst). That's desktop SSE2 counts; NEON needs fewer. Groups with no sounding voice are skipped. Korg doesn't publish the per-oscillator budget, so check with RLmeter. If a big chord still crackles, use fewer VOICES, a lighter mode, or fewer voices in the patch.
 
-The NTS-1 unit is ~8.5 KB (limit 48 KB) and links no library code beyond what Korg's examples use.
+The NTS-1 unit is ~13 KB (limit 48 KB) and links no library code beyond what Korg's examples use.
 
 ## Building
 
@@ -123,14 +123,21 @@ Desktop DSP tests check NaN/clipping/DC across every mode, shape, voice count an
 ./test/run.sh
 ```
 
+`test/alias.cc` (also run by `./test/run.sh`) measures aliasing on both engines: the worst folded harmonic on a held C6 and C4 per mode, which must stay below -90 dBc for the saws.
+
+## Sound quality
+
+The saws are band-limited with minBLEP steps: each saw is a plain ramp, and every jump gets a precomputed minimum-phase band-limited step (8 taps x 128 phases, made offline by `tools/gen_minblep.py`). On a held C6 with drive, crunch, drift and detune off, the worst folded harmonic is about -94 to -97 dBc in REESE, SUB+RS and HOOVER on both units (it was -41 to -47 dBc with the NTS-1's polyBLEP saws and -36 to -42 dBc with the microKORG 2's DPW saws). That's the saws alone: when a Reese stack's peaks reach the output limiter (NTS-1) or clamp (microKORG 2), their own distortion folds back at about -63 to -67 dBc on a C6. The TRIANGLE sub is polyBLAMP-smoothed on the NTS-1 and plain on the microKORG 2: about -53 / -58 dBc on a C6 and -77 / -82 dBc on a C4, fine for a sub. CRUNCH aliases on purpose.
+
 ## Layout
 
 ```
-core/         rollers.h (full DSP: NTS-1 mkII, desktop tests), rollers_lean4.h (4-voice NEON renderer: microKORG 2)
+core/         rollers.h (full DSP: NTS-1 mkII, desktop tests), rollers_lean4.h (4-voice NEON renderer: microKORG 2),
+              minblep_table.h (band-limited step table, generated by tools/gen_minblep.py)
 nts1mkii/     NTS-1 mkII unit: header.c (parameters), unit.cc (SDK callbacks), Makefile, config.mk
 microkorg2/   microKORG 2 unit: header.c, unit.cc (voice groups, voice events, virtual patch, optional load meter), Makefile, config.mk
 tools/mk2-meter/  RLmeter: the microKORG 2 unit built with the CPU load meter
-test/         render.cc, run.sh
+test/         render.cc, alias.cc, run.sh
 build.sh
 .github/workflows/build.yml   CI build + release
 ```

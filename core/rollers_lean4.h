@@ -13,8 +13,10 @@
  *   - all control maths (pitch drop, hoover dip, detune, drift, PWM, filter
  *     coefficients, drive / crunch settings) runs once per buffer per voice;
  *     the per-sample loop only steps linear ramps
- *   - saws are DPW (differentiated parabolic waveform, as in vox): branch-
- *     free, a few operations each, instead of polyBLEP
+ *   - saws are naive ramps (branch-free, two operations each); their jumps
+ *     get band-limited steps (minBLEP, the same static table as rollers.h)
+ *     in a short scalar pass per lane that skips straight from one wrap to
+ *     the next, so it costs a few operations per wrap, not per sample
  *   - shapers are cubic soft clips (no divides), sines are parabolic
  *
  * Same controls, modes and signal flow as rollers.h (sub stays clean, the
@@ -88,6 +90,48 @@ static R4_INLINE r4f trunc(r4f x) {
   return r;
 }
 
+// Band-limited steps for one lane. u (stride 4) is the lane's phase at each
+// sample, u0 its phase at the sample before. Every wrap (the phase falling
+// back by more than half; rising by more than half = crossing the edge
+// backwards, a PWM twin only) adds amp x its band-limited residual into b
+// (stride 4, starting at the sample after the jump). lo / hi bound the phase
+// step per sample: while it can't wrap yet, whole runs of samples are skipped.
+__attribute__((noinline)) static void blepScan(float *b, const float *u, float u0, float lo, float hi, float amp, int n) {
+  float prev = u0;
+  const float inv = 1.f / (hi * 1.001f + 1e-7f);
+  const bool skip = lo > 0.f;  // (only ever forward: runs can be skipped)
+  for (int i = 0; i < n;) {
+    if (skip) {
+      const float m = (1.f - prev) * inv;
+      const int k = m < 64.f ? (int)m - 1 : 64;
+      if (k > 0) {
+        i += k;
+        if (i >= n) break;
+        prev = u[(i - 1) * 4];
+      }
+    }
+    const float cur = u[i * 4];
+    const float dl = cur - prev;
+    float d = 0.f, before = 0.f;
+    if (dl < -0.5f) {
+      d = -2.f * amp;
+      before = cur / (dl + 1.f);
+    } else if (dl > 0.5f) {
+      d = 2.f * amp;
+      before = (1.f - cur) / (1.f - dl);
+    }
+    if (d != 0.f) {
+      int q = (int)(before * (float)kMinBlepPhases + 0.5f);  // nearest of 128 phases
+      q = q < 0 ? 0 : (q > kMinBlepPhases ? kMinBlepPhases : q);
+      const float *r = kMinBlep[q];
+      float *o = b + i * 4;
+      for (int k = 0; k < kMinBlepTaps; ++k) o[k * 4] += d * r[k];
+    }
+    prev = cur;
+    ++i;
+  }
+}
+
 }  // namespace r4
 
 class RollersGroup4 {
@@ -132,7 +176,8 @@ class RollersGroup4 {
     sub_ph_ = z;
     hp1_ = hp2_ = dcx_ = dcy_ = lp_ = hval_ = z;
     hacc_ = r4::splat(1.f);
-    for (int k = 0; k < kMaxSaws; ++k) z_[k] = z2_[k] = z;
+    for (int k = 0; k < kMaxSaws; ++k) last_p_[k] = last_q_[k] = z;
+    memset(blep_, 0, sizeof blep_);
     for (int j = 0; j < 4; ++j) reseed_[j] = true;
   }
 
@@ -169,6 +214,7 @@ class RollersGroup4 {
       sub_ph_[lane] = 0.f;
       hp1_[lane] = hp2_[lane] = dcx_[lane] = dcy_[lane] = lp_[lane] = 0.f;
       reseed_[lane] = true;
+      for (int i = 0; i < kMinBlepTaps; ++i) blep_[i][lane] = 0.f;  // no step tails from an old note
     }
     drop_env_[lane] = 1.f;
     hoov_env_[lane] = 1.f;
@@ -288,10 +334,10 @@ class RollersGroup4 {
           const float b = clampf(wE * huE * rt, 1e-5f, 0.45f);
           dt[k][j] = a;
           ddt[k][j] = (b - a) * inv_n;
-          // DPW gain 1/(4 dt)
-          const float ka = 0.25f / a, kb = 0.25f / b;
-          kk[k][j] = ka;
-          dkk[k][j] = (kb - ka) * inv_n;
+          // naive saw 2p - c, c = 1 + 2 dt x kMinBlepDelay: the minBLEP
+          // steps lag the ramp by that much, so this keeps the DC put
+          kk[k][j] = 1.f + 2.f * kMinBlepDelay * a;
+          dkk[k][j] = 2.f * kMinBlepDelay * (b - a) * inv_n;
           if (hoover) {
             const float pwS = pw_z_[j][k];
             pw_ph_[j][k] += pwm_hz * (1.f + 0.31f * k) * fn * kInvSR;
@@ -303,16 +349,13 @@ class RollersGroup4 {
           }
         }
         if (reseed_[j]) {
-          // DPW state = parabola one sample back, so the first sample is right
+          // band-limited steps: the phases one sample back (no wrap there)
           for (int k = 0; k < kMaxSaws; ++k) {
-            float p = ph_[k][j] - dt[k][j];
-            if (p < 0.f) p += 1.f;
-            const float a = 2.f * p - 1.f;
-            z_[k][j] = a * a;
+            const float p = ph_[k][j];
+            last_p_[k][j] = p;
             float p2 = p + pw[k][j];
             if (p2 >= 1.f) p2 -= 1.f;
-            const float b = 2.f * p2 - 1.f;
-            z2_[k][j] = b * b;
+            last_q_[k][j] = p2;
           }
           reseed_[j] = false;
         }
@@ -416,46 +459,52 @@ class RollersGroup4 {
     if (has_upper) {
       for (int k = 0; k < nv; ++k) {
         const bool first_saw = k == 0;
-        r4f p = ph_[k], zz = z_[k], d = dt[k], dd = ddt[k], g = kk[k], dg2 = dkk[k];
+        r4f p = ph_[k], d = dt[k], dd = ddt[k], c = kk[k], dc = dkk[k];
+        r4f *const P = ph_buf_, *const Q = pw_buf_;
         if (hoover) {
-          r4f zz2 = z2_[k], q = pw[k], dq = dpw[k];
+          r4f q = pw[k], dq = dpw[k];
           for (uint32_t s = 0; s < n; ++s) {
-            const r4f a = 2.f * p - 1.f;
-            const r4f pa = a * a;
-            const r4f sw = (pa - zz) * g;
-            zz = pa;
-            // PWM: 1.5 saw - 0.5 saw(t + pw)
+            // PWM: 1.5 saw - 0.5 saw(t + pw) = 3 t - t2 - c, naive
             const r4f t2 = p + q;
-            const r4f b = 2.f * r4::sel(t2 >= 1.f, t2 - 1.f, t2) - 1.f;
-            const r4f pb = b * b;
-            const r4f sw2 = (pb - zz2) * g;
-            zz2 = pb;
-            const r4f v = 1.5f * sw - 0.5f * sw2;
+            const r4f t2w = r4::sel(t2 >= 1.f, t2 - 1.f, t2);
+            const r4f v = 3.f * p - t2w - c;
             ub[s] = first_saw ? v : ub[s] + v;
+            P[s] = p;
+            Q[s] = t2w;
             q += dq;
             p += d;
             p = r4::sel(p >= 1.f, p - 1.f, p);
             d += dd;
-            g += dg2;
+            c += dc;
           }
-          z2_[k] = zz2;
         } else {
           for (uint32_t s = 0; s < n; ++s) {
-            // DPW saw: d/dt of (2t-1)^2, scaled by 1/(4 dt)
-            const r4f a = 2.f * p - 1.f;
-            const r4f pa = a * a;
-            const r4f v = (pa - zz) * g;
+            const r4f v = 2.f * p - c;  // naive saw
             ub[s] = first_saw ? v : ub[s] + v;
-            zz = pa;
+            P[s] = p;
             p += d;
             p = r4::sel(p >= 1.f, p - 1.f, p);
             d += dd;
-            g += dg2;
+            c += dc;
           }
         }
         ph_[k] = p;
-        z_[k] = zz;
+        // their jumps, band-limited, into blep_ (per lane, wrap to wrap)
+        for (int j = 0; j < 4; ++j) {
+          if (!live[j]) continue;
+          const float dS = dt[k][j], dE = dS + ddt[k][j] * (float)n;
+          const float lo = dS < dE ? dS : dE, hi = dS < dE ? dE : dS;
+          float *const b = &blep_[0][j];
+          r4::blepScan(b, &P[0][j], last_p_[k][j], lo, hi, hoover ? 1.5f : 1.f, (int)n);
+          last_p_[k][j] = P[n - 1][j];
+          if (hoover) {
+            const float aq = dpw[k][j] < 0.f ? -dpw[k][j] : dpw[k][j];
+            r4::blepScan(b, &Q[0][j], last_q_[k][j], lo - aq, hi + aq, -0.5f, (int)n);
+            last_q_[k][j] = Q[n - 1][j];
+          }
+        }
       }
+      for (uint32_t s = 0; s < n; ++s) ub[s] += blep_[s];
 
       // pass 3: split filter / tone, drive, crunch, DC blocker
       const float un = upper_norm;
@@ -531,8 +580,15 @@ class RollersGroup4 {
       }
       fade += d_fade;
       // the mix leaves headroom, so a hard clamp only catches rare overs
+#ifdef ROLLERS_TEST_NO_LIMIT
+      out[s] = y * (gain * fade);  // (test/alias.cc: the oscillators alone)
+#else
       out[s] = r4::clamp(y, -1.f, 1.f) * (gain * fade);
+#endif
     }
+    // the band-limited steps' tails carry into the next buffer
+    memmove(blep_, blep_ + n, sizeof(r4f) * kMinBlepTaps);
+    memset(blep_ + kMinBlepTaps, 0, sizeof(r4f) * n);
 
     if (switching) {
       mode_ = want_mode_;
@@ -588,9 +644,13 @@ class RollersGroup4 {
 
   // per-sample state, lane-vectorised
   r4f sub_ph_;
-  r4f ph_[kMaxSaws], z_[kMaxSaws], z2_[kMaxSaws];
+  r4f ph_[kMaxSaws];
+  r4f last_p_[kMaxSaws], last_q_[kMaxSaws];  // each saw's / PWM twin's phase at the last sample
   r4f hp1_, hp2_, dcx_, dcy_, lp_, hacc_, hval_;
   r4f sub_buf_[64], up_buf_[64];
+  r4f ph_buf_[64], pw_buf_[64];  // one saw's phases in this buffer (for the band-limited steps)
+  // band-limited step corrections: this buffer, then the tail into the next
+  r4f blep_[64 + kMinBlepTaps];
 };
 
 }  // namespace

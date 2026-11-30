@@ -7,3 +7,4 @@ dist/
 # desktop test artefacts
 test/render
 test/out/
+test/alias
