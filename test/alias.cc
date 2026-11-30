@@ -95,6 +95,37 @@ int main() {
                ok ? "ok" : "FAIL");
       }
 
+  // DC: a naive ramp with minimum-phase steps sits slope x the step's mean lag
+  // off centre unless lowered by it (kMinBlepDelay = the table's residual area
+  // averaged over phases). Both engines use this ramp, step and table; the
+  // outputs themselves are DC-blocked, so check the saw on its own: a C7
+  // saw built exactly as rollers.h does must average ~0.
+  {
+    rmath::BlepRing ring;
+    ring.clear();
+    const float dt = noteW0(96.f);
+    float ph = 0.123f;
+    double m = 0, m0 = 0;
+    const int len = 48000 * 4;
+    for (int i = 0; i < len; ++i) {
+      const float s = 2.f * ph - 1.f;
+      float tn = ph + dt;
+      if (tn >= 1.f) {
+        tn -= 1.f;
+        ring.add(1, -2.f, tn / dt);
+      }
+      ph = tn;
+      const float y = s + ring.take();
+      m += y - 2.f * kMinBlepDelay * dt;
+      m0 += y;
+    }
+    m /= len;
+    m0 /= len;
+    const bool ok = std::fabs(m) < 1e-3;
+    if (!ok) ++bad;
+    printf("== DC: band-limited saw at C7, mean %+.2e (%+.2e without the offset)  %s\n", m, m0, ok ? "ok" : "FAIL");
+  }
+
   printf("== speed: HOOVER 4 saws, drive + crunch, high notes (desktop, relative only) ==\n");
   {
     Rollers r;

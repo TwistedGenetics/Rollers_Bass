@@ -54,8 +54,10 @@ def main():
     L.append("#pragma once")
     if a.ns: L.append(f"namespace {a.ns} {{")
     L.append(f"enum {{ {a.name}Taps = {T}, {a.name}Phases = {P} }};")
-    L.append("// The step's centre of mass, in output samples. A naive ramp with minBLEP jumps is the")
-    L.append("// band-limited waveform plus (slope x this): subtract it to keep the DC where it was.")
+    L.append("// The step's centre of mass in output samples, which is also minus the residual area")
+    L.append("// averaged over phases (sum over k of row q, averaged over q). A naive ramp with minBLEP")
+    L.append("// jumps is the band-limited waveform plus slope x this: lower the ramp by it (a saw:")
+    L.append("// 2 t - 1 - 2 dt x delay) so its DC stays at 0. Two opposite saws (a pulse) cancel it.")
     L.append(f"static const float {a.name}Delay = {delay:.8f}f;")
     L.append(f"static const float {a.name}[{P + 1}][{T}] __attribute__((aligned(16))) = {{")
     for q in range(P + 1):

@@ -4,8 +4,10 @@
 // the next output instant; entry k = what it still lacks k samples later (step - 1).
 #pragma once
 enum { kMinBlepTaps = 8, kMinBlepPhases = 128 };
-// The step's centre of mass, in output samples. A naive ramp with minBLEP jumps is the
-// band-limited waveform plus (slope x this): subtract it to keep the DC where it was.
+// The step's centre of mass in output samples, which is also minus the residual area
+// averaged over phases (sum over k of row q, averaged over q). A naive ramp with minBLEP
+// jumps is the band-limited waveform plus slope x this: lower the ramp by it (a saw:
+// 2 t - 1 - 2 dt x delay) so its DC stays at 0. Two opposite saws (a pulse) cancel it.
 static const float kMinBlepDelay = 2.17345252f;
 static const float kMinBlep[129][8] __attribute__((aligned(16))) = {
   {-1.00000000e+00f, -9.71867842e-01f, -6.86881837e-01f, -1.14113884e-01f, 9.95073230e-02f, 4.11936698e-03f, -4.76817657e-03f, 6.02696463e-04f},
