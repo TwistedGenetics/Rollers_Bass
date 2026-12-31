@@ -49,7 +49,7 @@ F Attack, F Decay, F Sustain and F Release shape it; **Env Amt** is how far it m
 
 ## Your own presets
 
-On page 17 pick a slot, U1 to U16, choose a **Name** and turn **Load/Save** right, to SAVE. The whole sound is kept: every knob, the LFOs, the drawing, the matrix and any recorded moves. AUTO names it after the preset you started from.
+On page 17 pick a slot, U1 to U16, choose a **Name** then turn **Load/Save** right, to SAVE, and leave it there until it says SAVED. The whole sound is kept: every knob, the LFOs, the drawing, the matrix and any recorded moves. AUTO names it after the preset you started from.
 
 Load them on the Preset knob, where they follow the factory ones, or on this page by turning Load/Save left. That also puts back a preset you have changed. An empty slot changes nothing. Each is a file in the plugin's `data` folder on the card, so every project has them.
 
@@ -67,9 +67,11 @@ Load them on the Preset knob, where they follow the factory ones, or on this pag
 
 **Trying things until one works:** turn Rec to **LISTEN**. Move a knob: that pass is recorded and loops. Move it again and the new pass replaces the last one, for as long as you like. A pass that runs on past its end is fine, it stops listening until your hand does. **Undo** brings back the take before.
 
-**Saving it:** on SHAPES pick a Slot and turn Store right, to SAVE. The slot then shows the knob it holds. Turned left, to LOAD, it brings the moves back on the same knobs, just as they were. Or use it on anything: on DRAW SHAPE, Template USER 1 to 8 plays the slot's shape as the DRAWN source at full height, ready for the MATRIX. (With several knobs in a slot, it is the last one recorded.)
+**Saving it:** on SHAPES pick a Slot, turn Store right, to SAVE, and leave it there until it says SAVED. The slot then shows the knob it holds. Turned left, to LOAD, it brings the moves back on the same knobs, just as they were. Or use it on anything: on DRAW SHAPE, Template USER 1 to 8 plays the slot's shape as the DRAWN source at full height, ready for the MATRIX. (With several knobs in a slot, it is the last one recorded.)
 
 Slots are files in the plugin's `data` folder on the card, so every project has them. Keep that folder when you update. A project keeps its own copy of what it uses.
+
+**Store, Undo, Clear and Load/Save** act when the knob has rested on a choice for about half a second, once. Turning past one does nothing. To do the same thing again, go back to "-" first.
 
 - **Playback**: LOOP follows the song (or the tempo when it is stopped). NOTE restarts with each note; ONCE plays once per note and holds. For those two, recording starts with the next note instead.
 - Arm again to add a knob, or to replace a knob's moves (LISTEN does the same without arming). **Clear** removes the last one (turn left) or all (right).

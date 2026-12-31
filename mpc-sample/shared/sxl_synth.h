@@ -96,8 +96,7 @@ class SxlSynth : public mpc::Plugin {
     for (Voice &v : v_) { v.key = -1; v.sustained = false; v.amp.reset(); v.f1.reset(); v.f2.reset(); v.fenv = 0.f; }
     if (staged_) { std::copy(loaded_, loaded_ + Motion::kLanes, mo_.lane); mo_.newest = -1; staged_ = false; curveOn_ = stagedCurve_; std::copy(loadedCurve_, loadedCurve_ + Motion::kPoints, curve_); }
     mo_.recording = false;
-    for (Button b : {Button{moBase() + kMClear, 1}, {shapeBase() + kStore, 1}, {shapeBase() + kUndo, 0}, {myBase() + kMyStore, 1}}) if (getInt(b.param) != b.rest) set(b.param, (float)b.rest);
-    for (int &q : quiet_) q = 1 << 20;  // a project never opens with a button pressed
+    startButtons();
     rec_ = kRecOff;  // (Rec itself stays as it was saved: motion() starts it afresh)
     settling_ = false;
     what_ = 0;
@@ -139,7 +138,7 @@ class SxlSynth : public mpc::Plugin {
       }
       redraw_ = true;
     }
-    myPresets();
+    myPresets(ctx.numFrames);
     drawing();
     shapes(ctx.numFrames);
     motion(ctx);
@@ -292,8 +291,7 @@ class SxlSynth : public mpc::Plugin {
     c.fEvery = getInt(base + kFTrig) == 1;
   }
   // Saved shapes: a slot, what to do with it, and undo.
-  // Store and Clear act as soon as they leave the middle, one thing each way: a
-  // knob can't be turned past one action to reach another.
+  // Buttons on knobs: see rested().
   enum { kSlot = 0, kStore, kUndo, kNumShapeParams };
   virtual int shapeBase() const = 0;
   void addShapeParams() {
@@ -303,12 +301,13 @@ class SxlSynth : public mpc::Plugin {
     addParam(choiceParam("undo", "Undo", {"-", "UNDO"}, 0));
   }
   bool formatShape(int k, float v, std::string &out) const {
-    if (k == kStore && what_) { out = what_ == 1 ? "SAVE" : "LOAD"; return true; }
+    if (k == kStore) return said(kBtnStore, shapeBase() + kStore, v, v < 0.5f ? "LOADED" : "SAVED", out);
+    if (k == kUndo) return said(kBtnUndo, shapeBase() + kUndo, v, "DONE", out);
     if (k != kSlot) return false;
     const int s = std::min(Shapes::kSlots, std::max(1, (int)std::lround(v))), knob = Shapes::get().knob(s - 1);
     out = std::to_string(s) + " ";
-    if (knob < 0 || knob >= numParams()) out += "EMPTY";
-    else for (char ch : param(knob).name.substr(0, 6)) out += (char)std::toupper((unsigned char)ch);
+    if (knob < 0 || knob >= numParams()) out += "Empty";
+    else out += param(knob).name.substr(0, 6);
     return true;
   }
   // The user's presets: a slot, load or save, and a name. They are also on the
@@ -334,7 +333,7 @@ class SxlSynth : public mpc::Plugin {
     return t.substr(0, 11);
   }
   bool formatMy(int k, float v, std::string &out) const {
-    if (k == kMyStore && whatMine_) { out = whatMine_ == 1 ? "SAVE" : "LOAD"; return true; }
+    if (k == kMyStore) return said(kBtnMine, myBase() + kMyStore, v, v < 0.5f ? "LOADED" : "SAVED", out);
     if (k != kMySlot) return false;
     out = myText(std::min(Shapes::kPresets, std::max(1, (int)std::lround(v))) - 1);
     return true;
@@ -347,6 +346,7 @@ class SxlSynth : public mpc::Plugin {
   }
   static std::vector<float> motionDefaults() { return {kRecOff, 3, kPlayLoop, 2, 100, 1}; }
   bool formatMotion(int k, float v, std::string &out) {
+    if (k == kMClear) return said(kBtnClear, moBase() + kMClear, v, "DONE", out);
     if (k == kMDepth) { out = std::to_string((int)std::lround(v)) + "%"; return true; }
     if (k == kRec && v > 2.5f && mo_.takingAny()) { out = "REC"; return true; }
     if (k == kRec && v < 0.5f && mo_.any()) {  // how many knobs it holds
@@ -361,6 +361,20 @@ class SxlSynth : public mpc::Plugin {
     return mo_.any() && mo_.play != kPlayOff ? param(i).toPlain(mo_.position(i, getNormalised(i))) : get(i);
   }
 
+  // SAW UP -> Saw Up: capitals are half as wide again, so this can be shown
+  // much bigger. LFO, S+H, L1 and the like stay as they are.
+  static std::string title(const std::string &t) {
+    std::string o = t;
+    for (size_t a = 0; a < o.size();) {
+      size_t b = o.find(' ', a);
+      if (b == std::string::npos) b = o.size();
+      const std::string w = o.substr(a, b - a);
+      if (w != "LFO" && w != "RP" && w.find_first_of("0123456789+") == std::string::npos)
+        for (size_t i = a + 1; i < b; ++i) o[i] = (char)std::tolower((unsigned char)o[i]);
+      a = b + 1;
+    }
+    return o;
+  }
   // Value text for the parameters above; k is counted from modBase().
   bool formatMod(int k, float v, std::string &out) {
     char b[16];
@@ -385,6 +399,8 @@ class SxlSynth : public mpc::Plugin {
       out = b;
       return true;
     }
+    const mpc::Param &p = param(modBase() + k);
+    if (p.kind == mpc::Param::Kind::Choice && k != kPen) { out = title(p.choices[(size_t)std::min((int)p.choices.size() - 1, std::max(0, n))]); return true; }
     return false;
   }
 
@@ -457,13 +473,13 @@ class SxlSynth : public mpc::Plugin {
   }
   void motion(const mpc::ProcessContext &ctx) {
     const int b = moBase(), rec = getInt(b + kRec);
-    const int clear = pressed({b + kMClear, 1}) ? getInt(b + kMClear) + 1 : 0;  // 1 LAST, 3 ALL
+    const int clear = rested(kBtnClear, b + kMClear, 1, ctx.numFrames) + 1;  // 1 LAST, 3 ALL
     readMotion();
     if (clear) {
       if (mo_.recording) { mo_.recording = false; set(b + kRec, rec_ = kRecOff); }
       if (mo_.any()) mo_.keep();
       if (clear == 3) mo_.clear(); else mo_.clearLast();
-      set(b + kMClear, 1.f);
+      say(kBtnClear, kSayDone);
       redraw_ = true;
       return;
     }
@@ -534,28 +550,50 @@ class SxlSynth : public mpc::Plugin {
   }
 
   // The SHAPES page.
-  struct Button { int param, rest; int id = 0; };
-  // A knob used as a button: true once when it leaves rest, and then not until
-  // it has been left alone for 0.4 s, however far the hand turns on.
-  bool pressed(Button b) {
-    if (getInt(b.param) == b.rest) return false;
-    const bool first = quiet_[b.id] > (int)(0.4f * kRate);
-    quiet_[b.id] = 0;
-    if (first) return true;
-    set(b.param, (float)b.rest);
-    return false;
+  // A knob used as a button. The MPC Sample's knobs have end stops and are
+  // shared by every page, so the first touch can land anywhere. Nothing happens
+  // on the way past: an action fires when the knob has rested on it for 0.6 s,
+  // once, and is armed again by going back to "-". Returns what it rested on.
+  enum { kBtnClear = 0, kBtnStore, kBtnUndo, kBtnMine, kNumButtons };
+  enum { kSayNothing = 0, kSayDone, kSayEmpty };
+  struct Button { int zone = 0, still = 0; float at = 0.f; bool fired = true; };
+  int rested(int id, int p, int rest, int frames) {
+    Button &b = btn_[id];
+    const int zone = getInt(p);
+    const float v = getNormalised(p);
+    if (zone != b.zone) { b.zone = zone; b.fired = zone == rest; b.still = 0; b.at = v; say(id, kSayNothing); }
+    if (std::fabs(v - b.at) > 0.02f) { b.at = v; b.still = 0; }
+    if (b.fired) return -1;
+    b.still += frames;
+    if (b.still < (int)(0.6f * kRate)) return -1;
+    b.fired = true;
+    return zone;
+  }
+  void say(int id, int what) {  // kept with the position it is about
+    const int w = what == kSayNothing ? 0 : what | btn_[id].zone << 4;
+    if (say_[id].exchange(w) != w) redraw_ = true;
+  }
+  void startButtons() {  // a project never presses one by itself
+    const int p[kNumButtons] = {moBase() + kMClear, shapeBase() + kStore, shapeBase() + kUndo, myBase() + kMyStore};
+    for (int i = 0; i < kNumButtons; ++i) { btn_[i] = Button(); btn_[i].zone = getInt(p[i]); btn_[i].at = getNormalised(p[i]); say_[i] = kSayNothing; }
+  }
+  // What a button says once it has done its job, if v is where it stands.
+  bool said(int id, int p, float v, const char *done, std::string &out) const {
+    const int w = say_[id];
+    if (w == kSayNothing || (int)std::lround(v) != w >> 4 || getInt(p) != w >> 4) return false;
+    out = (w & 15) == kSayDone ? done : "EMPTY";
+    return true;
   }
 
   void shapes(int frames) {
-    for (int &q : quiet_) if (q < 1 << 20) q += frames;
     const int b = shapeBase();
-    if (pressed({b + kStore, 1, 1})) {  // the knob springs back now; the text shows the job until it is done
-      if (!what_) what_ = getInt(b + kStore) == 0 ? 2 : 1;
-      set(b + kStore, 1.f);
-    }
+    const int store = rested(kBtnStore, b + kStore, 1, frames);
+    if (store >= 0 && !what_) what_ = store == 0 ? 2 : 1;
+    if (getInt(b + kSlot) != slotSeen_) { slotSeen_ = getInt(b + kSlot); say(kBtnStore, kSayNothing); }
+    bool ok = false;
     const int what = what_;
-    if (pressed({b + kUndo, 0, 2})) {
-      set(b + kUndo, 0.f);
+    if (rested(kBtnUndo, b + kUndo, 0, frames) > 0) {
+      say(kBtnUndo, kSayDone);
       stopPass();
       mo_.swapUndo();
       movesFromPreset_ = false;
@@ -570,11 +608,13 @@ class SxlSynth : public mpc::Plugin {
         std::copy(mo_.lane, mo_.lane + Motion::kLanes, work_);
         std::swap(work_[0], work_[first]);
         if (!Shapes::get().store(slot, work_)) return;
+        ok = true;
         if (template_ == kUser1 + slot) template_ = -1;  // the drawn LFO is using it: take the new one
       }
     } else {
       if (!Shapes::get().copy(slot, work_)) return;
       if (work_[0].knob >= 0) {
+        ok = true;
         stopPass();
         mo_.keep();
         for (int i = 0; i < Motion::kLanes; ++i) {
@@ -588,6 +628,7 @@ class SxlSynth : public mpc::Plugin {
       }
     }
     what_ = 0;
+    say(kBtnStore, ok ? kSayDone : kSayEmpty);
     redraw_ = true;
   }
   // ---- the user's presets ----
@@ -614,12 +655,11 @@ class SxlSynth : public mpc::Plugin {
     syncDrawing();
     snapshot();
   }
-  void myPresets() {
+  void myPresets(int frames) {
     const int b = myBase();
-    if (pressed({b + kMyStore, 1, 3})) {
-      if (!whatMine_) whatMine_ = getInt(b + kMyStore) == 0 ? 2 : 1;
-      set(b + kMyStore, 1.f);
-    }
+    const int store = rested(kBtnMine, b + kMyStore, 1, frames);
+    if (store >= 0 && !whatMine_) whatMine_ = store == 0 ? 2 : 1;
+    if (getInt(b + kMySlot) != mySeen_) { mySeen_ = getInt(b + kMySlot); say(kBtnMine, kSayNothing); }
     if (!whatMine_ || mo_.takingAny()) return;
     const int slot = getInt(b + kMySlot) - 1;
     if (whatMine_ == 2) {
@@ -639,6 +679,7 @@ class SxlSynth : public mpc::Plugin {
       set(presetParam(), (float)preset_);
       movesFromPreset_ = true;
     }
+    say(kBtnMine, mine_.used ? kSayDone : kSayEmpty);
     whatMine_ = 0;
     redraw_ = true;
   }
@@ -940,7 +981,9 @@ class SxlSynth : public mpc::Plugin {
   Motion::Lane work_[Motion::kLanes];
   float curve_[Motion::kPoints] = {}, loadedCurve_[Motion::kPoints] = {};
   bool staged_ = false, stagedCurve_ = false, curveOn_ = false, settling_ = false;
-  int still_ = 0, quiet_[4] = {1 << 20, 1 << 20, 1 << 20, 1 << 20};
+  int still_ = 0, slotSeen_ = 1, mySeen_ = 1;
+  Button btn_[kNumButtons];
+  std::atomic<int> say_[kNumButtons] = {};
   std::atomic<int> what_{0}, whatMine_{0};  // 1 save, 2 load
   UserPreset mine_;
   bool movesFromPreset_ = false, opened_ = false;
@@ -973,7 +1016,7 @@ inline bool SxlSynth::formatFilter(int k, float v, std::string &out) const {
   switch (k) {
     case kFAttack: case kFDecay: case kFRelease: out = msText(v); return true;
     case kFSustain: case kKeyTrack: out = pct(v); return true;
-    default: return false;
+    default: out = v < 0.5f ? "As Play" : "Every"; return true;
   }
 }
 inline float volumeGain(float pc) { const float x = pc * 0.01f; return x * x * 1.6f; }

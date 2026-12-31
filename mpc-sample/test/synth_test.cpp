@@ -49,7 +49,9 @@ struct Synth {
   void resume() { e->dispatcher(e, effMainsChanged, 0, 1, nullptr, 0); }
   void suspend() { e->dispatcher(e, effMainsChanged, 0, 0, nullptr, 0); }
   std::string name(int p) { char b[64] = {}; e->dispatcher(e, effGetParamName, p, 0, b, 0); return b; }
-  std::string text(int p) { char b[64] = {}; e->dispatcher(e, effGetParamDisplay, p, 0, b, 0); return b; }
+  std::string shown(int p) { char b[64] = {}; e->dispatcher(e, effGetParamDisplay, p, 0, b, 0); return b; }
+  // As the tests name things: in capitals, but for the presets.
+  std::string text(int p) { std::string t = shown(p); const std::string n = name(p); if (n != "Preset" && n != "My Preset" && n != "Name" && t.find("Hz") == std::string::npos && t.find("ms") == std::string::npos && t.find(" st") == std::string::npos && t.find(" ct") == std::string::npos && t.find(" k") == std::string::npos && t.find(" s") == std::string::npos && t[0] != 'x') for (char &c : t) c = (char)toupper(c); return t; }
   int par(const char *n) { for (int i = 0; i < e->numParams; ++i) if (name(i) == n) return i; return -1; }
   bool has(const char *n) { return par(n) >= 0; }
   void set(const char *n, float v) { const int p = par(n); if (p >= 0) e->setParameter(e, p, v); }
@@ -59,6 +61,8 @@ struct Synth {
     for (int i = 0; i <= 1200; ++i) { e->setParameter(e, p, i / 1200.f); if (text(p) == t) return; }
     CHECK(false, "%s has no '%s'", n, t);
   }
+  // A button on a knob: rest on it, and go back to the middle.
+  std::string press(const char *n, const char *t) { pick(n, t); run(.75); const std::string said = text(par(n)); pick(n, "-"); run(.02); return said; }
   void send(int a, int b, int c, int off = 0) {
     VstMidiEvent m = {}; m.type = kVstMidiType; m.byteSize = sizeof(m); m.deltaFrames = off;
     m.midiData[0] = (char)a; m.midiData[1] = (char)b; m.midiData[2] = (char)c;
@@ -477,8 +481,8 @@ int main(int argc, char **argv) {
       s.pick("Depth", "100%");
       s.pick("Rec", "ARM"); s.run(.05); s.run(bar * 1.2, {}, block, [&](float t) { s.set("Cutoff", .5f + .4f * sinf(t * 3)); });
       CHECK(s.text(s.par("Rec")) == "2 KNOBS", "a second knob: %s", s.text(s.par("Rec")).c_str());
-      s.pick("Clear", "LAST"); s.run(.02); CHECK(s.text(s.par("Rec")) == "1 KNOB" && s.text(s.par("Clear")) == "-", "Clear LAST: %s", s.text(s.par("Rec")).c_str());
-      s.run(.5); s.pick("Clear", "ALL"); s.run(.02); CHECK(s.text(s.par("Rec")) == "OFF", "Clear ALL");
+      s.press("Clear", "LAST"); CHECK(s.text(s.par("Rec")) == "1 KNOB" && s.text(s.par("Clear")) == "-", "Clear LAST: %s", s.text(s.par("Rec")).c_str());
+      s.press("Clear", "ALL"); CHECK(s.text(s.par("Rec")) == "OFF", "Clear ALL");
       g_beat = 0; { const auto a = shape(s.run(bar * 2, on, block), bar, bar * .9); CHECK(off(a, std::vector<float>(40, a[0])) < .3f, "still moves after Clear"); }
       g_play = false;
     }
@@ -527,18 +531,18 @@ int main(int argc, char **argv) {
       g_beat = 0; const Buf q = s.run(bar, on, 64, [&](float t) { s.set("Volume", B(t + 128 / SR)); }); b = shape(q, bar * .02, bar * .9); s.run(.5);
       { g_beat = 0; const auto x = shape(s.run(bar * 2, on, 64), bar * 1.02, bar * .9); printf("   take two replaces it, within %.2f dB\n", off(b, x)); CHECK(off(b, x) < 1.f, "take two: %.2f dB", off(b, x)); }
       b = loop(s); CHECK(off(a, b) > 3, "the takes should differ");
-      s.pick("Undo", "UNDO"); s.run(.02); CHECK(off(loop(s), a) < .3f, "Undo should bring take one back (%.2f)", off(loop(s), a));
-      s.run(.5); s.pick("Undo", "UNDO"); s.run(.02); CHECK(off(loop(s), b) < .3f, "and again, take two (%.2f)", off(loop(s), b));
+      s.press("Undo", "UNDO"); CHECK(off(loop(s), a) < .3f, "Undo should bring take one back (%.2f)", off(loop(s), a));
+      s.press("Undo", "UNDO"); CHECK(off(loop(s), b) < .3f, "and again, take two (%.2f)", off(loop(s), b));
       // happy: save it, clear, load it
-      s.pick("Rec", "1 KNOB"); s.e->setParameter(s.e, s.par("Slot"), 1 / 7.f); s.pick("Store", "SAVE"); s.run(.05); CHECK(s.text(s.par("Store")) == "-", "SAVE didn't finish"); CHECK(s.text(s.par("Slot")) == "2 VOLUME", "Slot shows %s", s.text(s.par("Slot")).c_str());
-      s.pick("Clear", "ALL"); s.run(.02); s.set("Volume", .5f); { const auto x = loop(s); CHECK(off(x, std::vector<float>(40, x[0])) < .3f, "still moving"); }
-      s.pick("Store", "LOAD"); s.run(.05); CHECK(off(loop(s), b) < .3f, "LOAD: %.2f dB out", off(loop(s), b));
+      s.pick("Rec", "1 KNOB"); s.e->setParameter(s.e, s.par("Slot"), 1 / 7.f); s.press("Store", "SAVE"); CHECK(s.text(s.par("Slot")) == "2 VOLUME", "Slot shows %s", s.text(s.par("Slot")).c_str());
+      s.press("Clear", "ALL"); s.set("Volume", .5f); { const auto x = loop(s); CHECK(off(x, std::vector<float>(40, x[0])) < .3f, "still moving"); }
+      s.press("Store", "LOAD"); CHECK(off(loop(s), b) < .3f, "LOAD: %.2f dB out", off(loop(s), b));
       usleep(200000); }
     { // on the card: a fresh copy of the plugin, as after a restart
       const std::string from = argv[1], dir = from.substr(0, from.rfind('/') + 1), to = "/tmp/sxl_restart"; 
       CHECK(system(("rm -rf " + to + " && mkdir " + to + " && cp '" + from + "' " + to + "/p.so && cp -r '" + dir + "data' " + to + "/data").c_str()) == 0, "copy");
       void *l2 = dlopen((to + "/p.so").c_str(), RTLD_NOW | RTLD_LOCAL); Entry was = g_entry; if (l2) g_entry = (Entry)dlsym(l2, "VSTPluginMain"); CHECK(l2, "%s", dlerror());
-      { Synth s; dry(s); s.e->setParameter(s.e, s.par("Slot"), 1 / 7.f); CHECK(s.text(s.par("Slot")) == "2 VOLUME", "after a restart: %s", s.text(s.par("Slot")).c_str()); s.pick("Store", "LOAD"); s.run(.05); CHECK(off(loop(s), b) < .3f, "after a restart: %.2f dB out", off(loop(s), b)); }
+      { Synth s; dry(s); s.e->setParameter(s.e, s.par("Slot"), 1 / 7.f); CHECK(s.text(s.par("Slot")) == "2 VOLUME", "after a restart: %s", s.text(s.par("Slot")).c_str()); s.press("Store", "LOAD"); CHECK(off(loop(s), b) < .3f, "after a restart: %.2f dB out", off(loop(s), b)); }
       g_entry = was; }
     { // as a shape for the drawn LFO, sent anywhere; and a project keeps it when the slot changes
       Synth s; dry(s); s.pick("Source 1", "DRAWN"); s.pick("Dest 1", "VOLUME"); s.set("Amount 1", .8f); s.pick("D Rate", "1/4"); s.pick("Template", "USER 2"); s.run(.1);
@@ -546,20 +550,25 @@ int main(int argc, char **argv) {
       const auto x = loop(s); double sx = 0, sb = 0, xx = 0, bb = 0, xb = 0; for (int i = 0; i < 40; ++i) { sx += x[i] / 40; sb += b[i] / 40; } for (int i = 0; i < 40; ++i) { xx += pow(x[i] - sx, 2); bb += pow(b[i] - sb, 2); xb += (x[i] - sx) * (b[i] - sb); }
       printf("   as USER 2 in DRAW SHAPE it follows the recording: %.3f\n", xb / sqrt(xx * bb)); CHECK(xb / sqrt(xx * bb) > .95, "USER 2 doesn't follow it");
       void *c = nullptr; const VstIntPtr n = s.e->dispatcher(s.e, effGetChunk, 0, 0, &c, 0); std::vector<char> keep((char *)c, (char *)c + n);
-      { Synth q; dry(q); q.pick("Rec", "ARM"); q.run(.02); q.run(bar * 1.2, {}, 64, [&](float t) { q.set("Cutoff", A(t)); }); q.e->setParameter(q.e, q.par("Slot"), 1 / 7.f); q.pick("Store", "SAVE"); q.run(.05); CHECK(q.text(q.par("Slot")) == "2 CUTOFF", "overwrite: %s", q.text(q.par("Slot")).c_str()); }
+      { Synth q; dry(q); q.pick("Rec", "ARM"); q.run(.02); q.run(bar * 1.2, {}, 64, [&](float t) { q.set("Cutoff", A(t)); }); q.e->setParameter(q.e, q.par("Slot"), 1 / 7.f); q.press("Store", "SAVE"); CHECK(q.text(q.par("Slot")) == "2 CUTOFF", "overwrite: %s", q.text(q.par("Slot")).c_str()); }
       Synth q; q.e->dispatcher(q.e, effSetChunk, 0, n, keep.data(), 0); q.run(.1); CHECK(off(loop(q), x) < .2f, "the project should keep its own copy");
       s.pick("Step", "3"); s.run(.02); s.pick("Level", "+60%"); s.run(.02); CHECK(s.text(s.par("Template")) == "CUSTOM", "a drawn change makes it CUSTOM"); }
-    { // turned by hand, a click at a time from where it stands, as on the MPC
-      auto turn = [](Synth &s, const char *n, int clicks) { const int p = s.par(n); for (int i = 0; i < abs(clicks); ++i) { s.e->setParameter(s.e, p, std::min(1.f, std::max(0.f, s.e->getParameter(s.e, p) + (clicks > 0 ? .03f : -.03f)))); s.run(.02); } s.run(.6); };
-      Synth s; dry(s); s.e->setParameter(s.e, s.par("Slot"), 2 / 7.f); turn(s, "Rec", 40); CHECK(rec(s) == "LISTEN", "Rec turned to %s", rec(s).c_str());
+    { // turned by hand. The knobs have end stops and are shared by all pages, so
+      // the first touch jumps to wherever the knob happens to be (0..1).
+      auto sweep = [](Synth &s, const char *n, float from, float to, double secs) { const int p = s.par(n); s.run(secs, {}, 128, [&](float t) { s.e->setParameter(s.e, p, from + (to - from) * std::min(1.f, t / (float)secs)); }); s.e->setParameter(s.e, p, to); };
+      Synth s; dry(s); s.e->setParameter(s.e, s.par("Slot"), 2 / 7.f); sweep(s, "Rec", 0, 1, .4); CHECK(rec(s) == "LISTEN", "Rec turned to %s", rec(s).c_str());
       s.run(.7); g_beat = 1.3; s.run(bar * 1.3, on, 64, [&](float t) { if (t > .1 && t < .1 + bar) s.set("Volume", A(t)); }); s.run(.5); const auto x = loop(s);
       CHECK(off(x, std::vector<float>(40, x[0])) > 3, "nothing recorded");
-      turn(s, "Rec", -40); CHECK(rec(s) == "1 KNOB", "Rec off: %s", rec(s).c_str());
-      turn(s, "Store", 25); CHECK(s.text(s.par("Slot")) == "3 VOLUME" && s.text(s.par("Store")) == "-", "Store turned right: %s", s.text(s.par("Slot")).c_str());
-      turn(s, "Clear", 25); CHECK(rec(s) == "OFF" && s.text(s.par("Clear")) == "-", "Clear turned right: %s", rec(s).c_str());
-      turn(s, "Store", -25); CHECK(rec(s) == "1 KNOB", "Store turned left should load: %s", rec(s).c_str()); CHECK(off(loop(s), x) < .3f, "LOAD by hand: %.2f dB", off(loop(s), x));
-      turn(s, "Clear", -25); CHECK(rec(s) == "OFF", "Clear turned left: %s", rec(s).c_str());
-      turn(s, "Undo", 60); CHECK(rec(s) == "1 KNOB", "Undo turned far: only once (%s)", rec(s).c_str()); }
+      sweep(s, "Rec", 1, 0, .4); CHECK(rec(s) == "1 KNOB", "Rec off: %s", rec(s).c_str());
+      const int st = s.par("Store"), cl = s.par("Clear");
+      const std::string slot3 = s.text(s.par("Slot")); sweep(s, "Store", 0, 1, .4); CHECK(s.text(s.par("Slot")) == slot3, "saved on the way"); s.run(.7); CHECK(s.text(st) == "SAVED" && s.text(s.par("Slot")) == "3 VOLUME", "rested on SAVE: %s, %s", s.text(st).c_str(), s.text(s.par("Slot")).c_str());
+      sweep(s, "Clear", 0, 1, .4); s.run(.7); CHECK(rec(s) == "OFF" && s.text(cl) == "DONE", "Clear ALL: %s", rec(s).c_str());
+      // record something else, then LOAD with the knob still at the SAVE end: slot 3 must not be saved over
+      s.pick("Rec", "ARM"); s.run(.05); s.run(bar * 1.2, {}, 64, [&](float t) { s.set("Cutoff", B(t)); }); s.set("Cutoff", 1);
+      s.e->setParameter(s.e, st, .97f); s.run(.03); sweep(s, "Store", .97f, 0, .9); CHECK(s.text(s.par("Slot")) == "3 VOLUME", "turning towards LOAD saved again: %s", s.text(s.par("Slot")).c_str());
+      s.run(.7); CHECK(s.text(st) == "LOADED" && rec(s) == "1 KNOB", "rested on LOAD: %s, %s", s.text(st).c_str(), rec(s).c_str()); CHECK(off(loop(s), x) < .3f, "LOAD by hand: %.2f dB", off(loop(s), x));
+      s.run(3); s.e->setParameter(s.e, cl, .5f); s.run(.1); CHECK(rec(s) == "1 KNOB", "passing the middle did something");
+      s.e->setParameter(s.e, s.par("Slot"), 4 / 7.f); s.run(.05); CHECK(s.text(st) == "LOAD", "a new slot: %s", s.text(st).c_str()); s.e->setParameter(s.e, st, .5f); s.run(.05); s.e->setParameter(s.e, st, 0); s.run(.7); CHECK(s.text(st) == "EMPTY" || s.text(s.par("Slot")) != "5 EMPTY", "loading an empty slot says %s", s.text(st).c_str()); }
     { // NOTE: passes start with notes, and notes without a move leave the shape alone
       Synth s; dry(s); s.pick("Playback", "NOTE"); s.pick("Rec", "LISTEN"); s.run(.1);
       s.run(bar * 1.5, {{.2, 0x90, 84, 100}}, 64, [&](float t) { if (t > .2 && t < .2 + bar) s.set("Volume", A(t - .2)); });
@@ -583,16 +592,16 @@ int main(int argc, char **argv) {
       s.pick("Source 2", "DRAWN"); s.pick("Dest 2", "RESO"); s.set("Amount 2", .8f); s.run(.02); s.pick("Step", "4"); s.run(.02); s.pick("Level", "+80%"); s.run(.02);
       s.pick("Length", "1 BAR"); s.pick("Rec", "ARM"); s.run(.02); s.run(1.6, {}, 64, [&](float t) { if (t < 1.3f) s.set("Detune", .5f + .3f * sinf(t * 5)); });
       CHECK(s.text(s.par("Rec")) == "1 KNOB", "move: %s", s.text(s.par("Rec")).c_str());
-      slot(s, 3); s.pick("Name", "Growl"); s.pick("Load/Save", "SAVE"); s.run(.05);
-      CHECK(s.text(s.par("Load/Save")) == "-", "SAVE didn't finish"); shown = s.text(s.par("Preset")); CHECK(shown == "U3 Growl" && s.text(s.par("My Preset")) == "U3 Growl", "shown as %s", shown.c_str());
+      slot(s, 3); s.pick("Name", "Growl"); s.press("Load/Save", "SAVE");
+      shown = s.text(s.par("Preset")); CHECK(shown == "U3 Growl" && s.text(s.par("My Preset")) == "U3 Growl", "shown as %s", shown.c_str());
       was = play(s); set1 = sound(s);
       // a factory preset doesn't keep its moves; back on the Preset knob it is all there again
       s.pick("Preset", s.has("Blend") ? "Rolling Sub" : "Sub Weight"); s.run(.05); CHECK(s.text(s.par("Rec")) == "OFF", "its moves leaked into a factory preset");
       { Synth q; q.pick("Preset", q.has("Blend") ? "Rolling Sub" : "Sub Weight"); q.run(.05); CHECK(far(play(s), play(q)) < -120, "a factory preset sounds different after it"); }
       s.pick("Preset", "U3 Growl"); s.run(.05); CHECK(sound(s) == set1, "settings differ after a reload"); const float d = far(play(s), was); printf("   saved, left, loaded: difference %.0f dB\n", d); CHECK(d < -120, "sounds different: %.1f dB", d);
       // changed and loaded again; by hand, a click at a time
-      s.set("Cutoff", .9f); s.run(.6); for (int i = 0; i < 20; ++i) { s.e->setParameter(s.e, s.par("Load/Save"), std::max(0.f, s.e->getParameter(s.e, s.par("Load/Save")) - .03f)); s.run(.02); } CHECK(sound(s) == set1, "LOAD by hand");
-      s.pick("Preset", s.has("Blend") ? "Speaker Rip" : "Screamer"); s.run(.05); slot(s, 16); s.pick("Name", "AUTO"); s.run(.6); s.pick("Load/Save", "SAVE"); s.run(.05); CHECK(s.text(s.par("Preset")) == (s.has("Blend") ? "U16 Speaker" : "U16 Screame"), "AUTO name: %s", s.text(s.par("Preset")).c_str());
+      s.set("Cutoff", .9f); { const int p = s.par("Load/Save"); s.e->setParameter(s.e, p, .98f); s.run(.03); s.run(.8, {}, 128, [&](float t) { s.e->setParameter(s.e, p, std::max(0.f, .98f - t * 1.3f)); }); s.run(.7); CHECK(s.text(p) == "LOADED", "LOAD says %s", s.text(p).c_str()); s.e->setParameter(s.e, p, .5f); s.run(.02); } CHECK(sound(s) == set1, "LOAD by hand");
+      s.pick("Preset", s.has("Blend") ? "Speaker Rip" : "Screamer"); s.run(.05); slot(s, 16); s.pick("Name", "AUTO"); s.press("Load/Save", "SAVE"); CHECK(s.text(s.par("Preset")) == (s.has("Blend") ? "U16 Speaker" : "U16 Screame"), "AUTO name: %s", s.text(s.par("Preset")).c_str());
       usleep(250000); }
     { // after a restart, from the card; and a damaged file is just an empty slot
       const std::string from = argv[1], dir = from.substr(0, from.rfind('/') + 1), to = "/tmp/sxl_restart2";

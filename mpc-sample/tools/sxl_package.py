@@ -17,6 +17,7 @@ import argparse
 import io
 import json
 import math
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -55,28 +56,27 @@ def label(kind, height, colour):
             "justification": "horizontallyCentred verticallyCentred", "case": "Original"}, "type": kind, "handleName": "Data"}
 
 
-def knob_component():
+def knob_component(value=124):
     act = lambda on, handler, handle, extra: {"version": 2, "onAction": on, "handler": handler, "handleName": handle,
                                               "additionalData": extra, "handle remapping": {"version": 1, "map": []}}
     return component([
         part("Focus", "Focus", {"version": 1, "backgroundColour": "00000000", "outlineColour": "00000000",
                                 "backgroundInset": 2.0, "outlineThickness": 0.0}, f"0 0 {COL_W} 508", when="WhenFocussed"),
-        part("Name", "Label", label("Name", 104, INK), f"0 0 {COL_W} 124"),
         part("Knob", "Knob", {"version": 5, "knobType": "FilmStrip", "filmStrip": "big_knob.png", "numFrames": FRAMES,
                               "invert": False, "dragOrientation": "Vertical", "handleName": "Data"},
              f"{(COL_W - KNOB) // 2} 142 {KNOB} {KNOB}"),
-        part("Value", "Label", label("Value", 124, ACCENT), f"0 350 {COL_W} 150"),
+        part("Value", "Label", label("Value", value, ACCENT), f"0 350 {COL_W} 150"),
     ], actions=[act("Mouse Down", "Q-Link", "Data", ""), act("Double Click", "Show Overlay", "", "knob overlay"),
                 act("Enter Pressed", "Show Overlay", "", "knob overlay")])
 
 
-def slim_component():
+def slim_component(value=124):
     """A control without its knob, for under the drawing."""
-    kids = knob_component()["componentsData"]
+    kids = knob_component(value)["componentsData"]
     kids[0]["bounds"]["bounds"] = f"0 0 {COL_W} 260"
-    kids[3]["bounds"]["bounds"] = f"0 112 {COL_W} 144"
+    kids[2]["bounds"]["bounds"] = f"0 112 {COL_W} 144"
     c = knob_component()
-    c["componentsData"] = [kids[0], kids[1], kids[3]]
+    c["componentsData"] = [kids[0], kids[2]]
     return c
 
 
@@ -119,6 +119,32 @@ def length_strip():
     return png(out)
 
 
+# SXL has no Titillium: it shows labels in an Arial-like font, wider than ours, and breaks or cuts what doesn't fit
+# (seen on a real MPC Sample). So the names are part of the picture, and each value gets the biggest size its longest
+# text fits at. Widths in 1/1000 em; the em is 0.87 of a label's height.
+ARIAL = {**dict.fromkeys("abdeghnopquL0123456789?_", 556), **dict.fromkeys("cksvxyzJ", 500), **dict.fromkeys("ijl", 222),
+         **dict.fromkeys(" ./,:!ftI", 278), **dict.fromkeys("-r()", 333), **dict.fromkeys("ABEKPSVXY", 667),
+         **dict.fromkeys("CDHNRUw", 722), **dict.fromkeys("GOQ", 778), **dict.fromkeys("FTZ", 611), "m": 833, "M": 833,
+         "W": 944, "%": 889, "+": 584}
+
+
+def value_height(texts, most=124):
+    em = max(sum(ARIAL.get(c, 600) for c in t) for t in texts) / 1000
+    return min(most, int((COL_W - 14) / em / 0.87))
+
+
+def texts_of(p, params):
+    """The widest things a control can say."""
+    t = list(p["choices"])
+    if re.match(r"(L\d|D) (Shape|Run)|Template|Source|Dest|F Trig", p["name"]):  # as SxlSynth::title() shows them
+        t = [" ".join(w if w == "LFO" or re.search(r"[0-9+]", w) else w.capitalize() for w in c.split(" ")) for c in t]
+    t = t or ["0.02 Hz", "8 BARS", "-100%"]
+    recordable = [q["name"][:6] for q in params if not q["choices"]]
+    mine = [f"U16 {c}"[:11] for q in params if q["name"] in ("Name", "Preset") for c in (x[:8] for x in q["choices"])]
+    return t + {"Rec": ["6 KNOBS"], "Slot": [f"8 {n}" for n in recordable], "Store": ["LOADED"], "Load/Save": ["LOADED"], "Undo": ["DONE"],
+                "Clear": ["DONE"], "Preset": mine, "My Preset": mine}.get(p["name"], [])
+
+
 def knob_strip():
     k = 4
     out = Image.new("RGBA", (KNOB, KNOB * FRAMES), (0, 0, 0, 0))
@@ -145,7 +171,7 @@ def png(im):
     return b.getvalue()
 
 
-def background(title, n, total, fonts, drawing=False):
+def background(title, n, total, fonts, names, drawing=False):
     im = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(im)
     f = ImageFont.truetype(str(fonts / "TitilliumWeb-Bold.ttf"), 84)
@@ -156,6 +182,12 @@ def background(title, n, total, fonts, drawing=False):
         for i in range(0, STEPS + 1, 4):
             d.line((BAR_X + i * BAR_W, BAR_Y, BAR_X + i * BAR_W, BAR_Y + BAR_H), fill=TRACK, width=8 if i % 16 == 0 else 4)
         d.line((BAR_X, BAR_Y + BAR_H // 2, BAR_X + STEPS * BAR_W, BAR_Y + BAR_H // 2), fill=TRACK, width=4)
+    for x, name in zip(COL_X, names):
+        size = 104
+        while d.textlength(name, font=ImageFont.truetype(str(fonts / "TitilliumWeb-Bold.ttf"), size)) > COL_W - 12:
+            size -= 2
+        d.text((x + COL_W / 2, (360 if drawing else 116) + 60), name, font=ImageFont.truetype(str(fonts / "TitilliumWeb-Bold.ttf"), size),
+               fill=INK, anchor="mm")
     for x in (432, 848):
         d.line((x, 364 if drawing else 120, x, H - 20), fill=TRACK, width=4)
     return png(im)
@@ -203,14 +235,14 @@ def main():
     if man["format"] != "vst2" or man["kind"] != "instrument" or len(man["uid"]) != 4:
         sys.exit("SXL needs a vst2 instrument with a four-letter uid")
 
-    defs = [{"key": "bigKnob", "value": knob_component()}, {"key": "slimKnob", "value": slim_component()}]
+    defs, made = [], set()
     tabs, plain, sample, files = [], [], [], {}
     fonts = Path(a.sdk) / "tools/fonts"
     for n, title in enumerate(pages):
         key = f"{title}|{title}"
         bg = f"bg_{n + 1}.png"
         drawing = title.startswith("DRAW")
-        files[bg] = background(title, n + 1, len(pages), fonts, drawing)
+        files[bg] = background(title, n + 1, len(pages), fonts, [params[i]["name"] for i in shown[n]], drawing)
         kids = [part("Background", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": bg}, f"0 0 {W} {H}")]
         if drawing:
             kids += [strip(f"Bar {i + 1}", "bar.png", FRAMES, f"{BAR_X + i * BAR_W} {BAR_Y} {BAR_W} {BAR_H}", first + i)
@@ -219,7 +251,12 @@ def main():
             kids.append(strip("Length", "length.png", STEPS - 1, f"{BAR_X} {BAR_Y + BAR_H + 4} {BAR_W * STEPS} 14", where["Steps"]))
         for i in range(3):
             p = params[shown[n][i]]
-            kids.append(part(p["name"], "slimKnob" if drawing else "bigKnob", {"version": 1, "handleName": "Data"},
+            size = value_height(texts_of(p, params))
+            kind = f"{'slim' if drawing else 'big'}Knob{size}"
+            if kind not in made:
+                made.add(kind)
+                defs.insert(0, {"key": kind, "value": (slim_component if drawing else knob_component)(size)})
+            kids.append(part(p["name"], kind, {"version": 1, "handleName": "Data"},
                              f"{COL_X[i]} 360 {COL_W} 260" if drawing else f"{COL_X[i]} 116 {COL_W} 508",
                              remap=[{"key": "Data", "value": f"Parameter {shown[n][i]}"}], hw="Yes", invalid="Hide"))
         defs.append({"key": key, "value": component(kids, "ff" + BG.lstrip("#"))})
