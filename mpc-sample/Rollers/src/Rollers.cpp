@@ -111,7 +111,7 @@ class RollersSynth : public sxl::SxlSynth {
     i.name = "Rollers";
     i.vendor = "Twisted Genetics";
     i.uniqueId = MPC_FOURCC('T', 'G', 'r', 'l');
-    i.version = 510;
+    i.version = 600;
     i.isInstrument = true;
     i.numInputs = 0;
     i.numOutputs = 2;
@@ -149,6 +149,7 @@ class RollersSynth : public sxl::SxlSynth {
     addParam(intParam("bend", "Bend", 0, 24, 2, ""));
     std::vector<std::string> names;
     for (const Preset &p : kPresets) names.push_back(p.name);
+    addMyNames(names);
     addParam(choiceParam("preset", "Preset", names, 0));
     addParam(intParam("octave", "Octave", -3, 3, 0));
     addParam(floatParam("fine", "Fine", -100, 100, 0, "", 0));
@@ -163,7 +164,8 @@ class RollersSynth : public sxl::SxlSynth {
     addParam(floatParam("subdirt", "Sub Dirt", 0, 100, x[xSubDirt], "", 0));
     addFilterParams(filterOf(0));
     addShapeParams();
-    if (numParams() != kShapes + kNumShapeParams) mpc::log("Rollers: parameter count mismatch");
+    addMyParams();
+    if (numParams() != kShapes + kNumShapeParams + kNumMyParams) mpc::log("Rollers: parameter count mismatch");
     for (int k = 0; k < kNumPresets; ++k) {
       std::vector<float> v = soundOf(k);
       v.insert(v.end(), {2.f, (float)k, 0.f, 0.f});
@@ -174,13 +176,15 @@ class RollersSynth : public sxl::SxlSynth {
       v.insert(v.end(), kPresets[k].x, kPresets[k].x + kNumExtra);
       const std::vector<float> f = filterOf(k);
       v.insert(v.end(), f.begin(), f.end());
-      v.insert(v.end(), {1.f, 1.f, 0.f});  // SHAPES
+      v.insert(v.end(), {1.f, 1.f, 0.f, 1.f, 1.f, 0.f});  // SHAPES, MY PRESETS
       addProgram(kPresets[k].name, v);
     }
     osc_.init();
   }
 
   bool formatValue(int i, float v, std::string &out) override {
+    if (i == kPreset) return formatPreset(v, out);
+    if (i >= kShapes + kNumShapeParams) return formatMy(i - kShapes - kNumShapeParams, v, out);
     if (i >= kShapes) return formatShape(i - kShapes, v, out);
     if (i >= kFilter) return formatFilter(i - kFilter, v, out);
     if (i == kExtra + xType) return false;
@@ -201,6 +205,7 @@ class RollersSynth : public sxl::SxlSynth {
 
  protected:
   int presetParam() const override { return kPreset; }
+  int factoryPresets() const override { return kNumPresets; }
   int modBase() const override { return kNumParams; }
   int shapeBase() const override { return kShapes; }
   std::vector<std::string> engineDests() const override { return {"BLEND", "DETUNE", "DRIVE", "CRUNCH", "BITE", "GROWL", "SUB LEV"}; }

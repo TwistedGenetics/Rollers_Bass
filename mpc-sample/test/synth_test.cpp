@@ -277,7 +277,7 @@ int main(int argc, char **argv) {
   printf("\n4) Presets, a 174 BPM bassline (dB)\n   %-12s %7s %7s\n", "", "loud", "peak");
   for (size_t p = 0; p < names.size(); ++p) {
     Synth s; const int kp = s.par("Preset");
-    s.e->setParameter(s.e, kp, (float)p / (names.size() - 1)); s.run(.05);
+    s.e->setParameter(s.e, kp, (float)p / (names.size() + 15)); s.run(.05);
     CHECK(s.text(kp) == names[p], "Preset knob shows %s, program is %s", s.text(kp).c_str(), names[p].c_str());
     Synth q; q.e->dispatcher(q.e, effSetProgram, 0, (VstIntPtr)p, nullptr, 0); q.run(.05);
     for (int i = 0; i < s.e->numParams; ++i) CHECK(s.text(i) == q.text(i), "%s: %s differs between the knob and the preset menu", names[p].c_str(), s.name(i).c_str());
@@ -300,7 +300,7 @@ int main(int argc, char **argv) {
 
   // 5) A project keeps an edited preset (loading it must not reset the edits).
   {
-    Synth s; s.e->setParameter(s.e, s.par("Preset"), 5.f / (names.size() - 1)); s.run(.05);
+    Synth s; s.e->setParameter(s.e, s.par("Preset"), 5.f / (names.size() + 15)); s.run(.05);
     s.set("Cutoff", .37f); s.set("Attack", .5f); s.run(.05);
     void *c = nullptr; const VstIntPtr n = s.e->dispatcher(s.e, effGetChunk, 0, 0, &c, 0);
     std::vector<char> keep((char *)c, (char *)c + n);
@@ -321,11 +321,11 @@ int main(int argc, char **argv) {
 
   // 7) The screen: names and values short enough for big text.
   { Synth s; for (int p = 0; p < s.e->numParams; ++p) { CHECK(s.name(p).size() <= 9, "name %s", s.name(p).c_str());
-      for (int i = 0; i <= 200; ++i) { s.e->setParameter(s.e, p, i / 200.f); const std::string t = s.text(p); CHECK(!t.empty() && t.size() <= (s.name(p) == "Preset" ? 11u : 8u), "%s: %s", s.name(p).c_str(), t.c_str()); } } }
+      for (int i = 0; i <= 200; ++i) { s.e->setParameter(s.e, p, i / 200.f); const std::string t = s.text(p); CHECK(!t.empty() && t.size() <= (s.name(p) == "Preset" || s.name(p) == "My Preset" ? 11u : 8u), "%s: %s", s.name(p).c_str(), t.c_str()); } } }
 
   // 8) CPU, worst preset with the most voices it can have.
   { double w = 0; std::string who;
-    for (size_t p = 0; p < names.size(); ++p) { Synth s; s.e->setParameter(s.e, s.par("Preset"), (float)p / (names.size() - 1)); s.run(.05); if (plays.size() > 2) s.pick("Play", "POLY"); s.set("Drive", 1); s.set("Crunch", 1);
+    for (size_t p = 0; p < names.size(); ++p) { Synth s; s.e->setParameter(s.e, s.par("Preset"), (float)p / (names.size() + 15)); s.run(.05); if (plays.size() > 2) s.pick("Play", "POLY"); s.set("Drive", 1); s.set("Crunch", 1);
       const auto a = std::chrono::steady_clock::now(); s.run(6, {{0, 0x90, 36, 100}, {0, 0x90, 43, 100}, {0, 0x90, 48, 100}, {0, 0x90, 55, 100}});
       const double pc = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() / 6 * 100; if (pc > w) { w = pc; who = names[p]; } }
     printf("\n8) CPU: worst %.2f %% of real time on this machine (%s)\n", w, who.c_str()); }
@@ -566,6 +566,40 @@ int main(int argc, char **argv) {
       const auto x = shape(s.run(bar * 1.2, on, 64), .03, bar * .9), y = shape(s.run(bar * 1.2, {{0, 0x90, 84, 100}}, 64), .03, bar * .9);
       CHECK(off(x, y) < .3f, "NOTE: a note without a move changed it"); CHECK(off(x, std::vector<float>(40, x[0])) > 3, "NOTE: nothing recorded"); CHECK(rec(s) == "LISTEN", "NOTE: %s", rec(s).c_str()); }
     g_play = false;
+  }
+
+  // 10c) The user's own presets.
+  {
+    printf("\n10c) Own presets\n");
+    std::vector<Ev> riff2 = {{0, 0x90, 36, 100}, {.6, 0x80, 36, 0}, {.7, 0x90, 43, 90}, {1.2, 0x80, 43, 0}, {1.3, 0x90, 36, 120}, {1.9, 0x80, 36, 0}};
+    auto play = [&](Synth &s) { s.suspend(); s.resume(); g_play = true; g_beat = 0; const Buf o = s.run(2.8, riff2); g_play = false; return o; };
+    auto far = [](const Buf &a, const Buf &b) { float w = 0; for (size_t i = 0; i < a.size(); ++i) w = std::max(w, fabsf(a[i] - b[i])); return db(w); };
+    auto sound = [](Synth &s) { std::vector<std::string> t; for (int i = 0; i < s.e->numParams; ++i) { const std::string n = s.name(i); if (n != "Rec" && n != "Clear" && n != "Slot" && n != "Store" && n != "Undo" && n != "My Preset" && n != "Load/Save" && n != "Name" && n != "Preset") t.push_back(n + "=" + s.text(i)); } return t; };
+    auto slot = [](Synth &s, int k) { s.e->setParameter(s.e, s.par("My Preset"), (k - 1) / 15.f); };
+    Buf was; std::vector<std::string> set1; std::string shown;
+    { Synth s; s.pick("Preset", s.has("Blend") ? "Dark Reese" : "Neuro Rs"); s.run(.05);
+      // everything changed: knobs, an LFO, a drawing, a recorded move
+      s.set("Cutoff", .42f); s.set("Drive", .8f); s.set("F Attack", .2f); s.pick("L1 Run", "SYNC"); s.run(.02); s.pick("L1 Rate", "1/8"); s.pick("Source 1", "LFO 1"); s.pick("Dest 1", "CUTOFF"); s.set("Amount 1", .7f);
+      s.pick("Source 2", "DRAWN"); s.pick("Dest 2", "RESO"); s.set("Amount 2", .8f); s.run(.02); s.pick("Step", "4"); s.run(.02); s.pick("Level", "+80%"); s.run(.02);
+      s.pick("Length", "1 BAR"); s.pick("Rec", "ARM"); s.run(.02); s.run(1.6, {}, 64, [&](float t) { if (t < 1.3f) s.set("Detune", .5f + .3f * sinf(t * 5)); });
+      CHECK(s.text(s.par("Rec")) == "1 KNOB", "move: %s", s.text(s.par("Rec")).c_str());
+      slot(s, 3); s.pick("Name", "Growl"); s.pick("Load/Save", "SAVE"); s.run(.05);
+      CHECK(s.text(s.par("Load/Save")) == "-", "SAVE didn't finish"); shown = s.text(s.par("Preset")); CHECK(shown == "U3 Growl" && s.text(s.par("My Preset")) == "U3 Growl", "shown as %s", shown.c_str());
+      was = play(s); set1 = sound(s);
+      // a factory preset doesn't keep its moves; back on the Preset knob it is all there again
+      s.pick("Preset", s.has("Blend") ? "Rolling Sub" : "Sub Weight"); s.run(.05); CHECK(s.text(s.par("Rec")) == "OFF", "its moves leaked into a factory preset");
+      { Synth q; q.pick("Preset", q.has("Blend") ? "Rolling Sub" : "Sub Weight"); q.run(.05); CHECK(far(play(s), play(q)) < -120, "a factory preset sounds different after it"); }
+      s.pick("Preset", "U3 Growl"); s.run(.05); CHECK(sound(s) == set1, "settings differ after a reload"); const float d = far(play(s), was); printf("   saved, left, loaded: difference %.0f dB\n", d); CHECK(d < -120, "sounds different: %.1f dB", d);
+      // changed and loaded again; by hand, a click at a time
+      s.set("Cutoff", .9f); s.run(.6); for (int i = 0; i < 20; ++i) { s.e->setParameter(s.e, s.par("Load/Save"), std::max(0.f, s.e->getParameter(s.e, s.par("Load/Save")) - .03f)); s.run(.02); } CHECK(sound(s) == set1, "LOAD by hand");
+      s.pick("Preset", s.has("Blend") ? "Speaker Rip" : "Screamer"); s.run(.05); slot(s, 16); s.pick("Name", "AUTO"); s.run(.6); s.pick("Load/Save", "SAVE"); s.run(.05); CHECK(s.text(s.par("Preset")) == (s.has("Blend") ? "U16 Speaker" : "U16 Screame"), "AUTO name: %s", s.text(s.par("Preset")).c_str());
+      usleep(250000); }
+    { // after a restart, from the card; and a damaged file is just an empty slot
+      const std::string from = argv[1], dir = from.substr(0, from.rfind('/') + 1), to = "/tmp/sxl_restart2";
+      CHECK(system(("rm -rf " + to + " && mkdir " + to + " && cp '" + from + "' " + to + "/p.so && cp -r '" + dir + "data' " + to + "/data && rm -f " + to + "/data/'Preset 9.preset' && head -c 700 " + to + "/data/'Preset 16.preset' > " + to + "/data/'Preset 5.preset' && head -c 3000 /dev/urandom > " + to + "/data/'Preset 6.preset'").c_str()) == 0, "copy");
+      void *l2 = dlopen((to + "/p.so").c_str(), RTLD_NOW | RTLD_LOCAL); Entry e0 = g_entry; if (l2) g_entry = (Entry)dlsym(l2, "VSTPluginMain"); CHECK(l2, "%s", dlerror());
+      { Synth s; s.pick("Preset", "U3 Growl"); s.run(.05); CHECK(sound(s) == set1, "settings differ after a restart"); { const float d = far(play(s), was); printf("   after a restart, from the card: %.0f dB\n", d); CHECK(d < -45, "after a restart: %.1f dB", d); } s.pick("Preset", "U9 Empty"); s.run(.05); CHECK(sound(s) == set1, "an empty slot should change nothing"); slot(s, 5); CHECK(s.text(s.par("My Preset")) == "U5 Empty", "damaged: %s", s.text(s.par("My Preset")).c_str()); slot(s, 6); CHECK(s.text(s.par("My Preset")) == "U6 Empty", "damaged: %s", s.text(s.par("My Preset")).c_str()); }
+      g_entry = e0; }
   }
 
   // 11) The filter envelope, read through the matrix: FILT ENV on VOLUME is its shape.

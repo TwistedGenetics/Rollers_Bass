@@ -246,7 +246,7 @@ def main():
         put("INSTALL.txt", (proj / "INSTALL.txt").read_text())
         put("plugin.json", json.dumps(out_man, indent=2) + "\n")
         put(so, lib)
-        put("data/README.txt", "Your saved shapes live here (User 1.shape to User 8.shape). Keep this folder when you update.\n"
+        put("data/README.txt", "Your saved presets and shapes live here (Preset 1.preset, User 1.shape...). Keep this folder when you update.\n"
                                "Don't delete this file: the plugin uses it to find this folder on the card.\n")
         put("version.xml", (built / "version.xml").read_bytes())
         put("LICENSE", (repo / "LICENSE").read_bytes())

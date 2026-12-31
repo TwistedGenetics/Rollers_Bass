@@ -89,15 +89,14 @@ class SxlSynth : public mpc::Plugin {
 
   explicit SxlSynth(const mpc::PluginInfo &i) : mpc::Plugin(i) {
     for (Voice &v : v_) { v.amp.setSampleRate(kRate); v.f1.setSampleRate(kRate); v.f2.setSampleRate(kRate); }
-    Shapes::get().open();
   }
-  ~SxlSynth() override { Shapes::get().close(); }
+  ~SxlSynth() override { if (opened_) Shapes::get().close(); }
 
   void reset() override {
     for (Voice &v : v_) { v.key = -1; v.sustained = false; v.amp.reset(); v.f1.reset(); v.f2.reset(); v.fenv = 0.f; }
     if (staged_) { std::copy(loaded_, loaded_ + Motion::kLanes, mo_.lane); mo_.newest = -1; staged_ = false; curveOn_ = stagedCurve_; std::copy(loadedCurve_, loadedCurve_ + Motion::kPoints, curve_); }
     mo_.recording = false;
-    for (Button b : {Button{moBase() + kMClear, 1}, {shapeBase() + kStore, 1}, {shapeBase() + kUndo, 0}}) if (getInt(b.param) != b.rest) set(b.param, (float)b.rest);
+    for (Button b : {Button{moBase() + kMClear, 1}, {shapeBase() + kStore, 1}, {shapeBase() + kUndo, 0}, {myBase() + kMyStore, 1}}) if (getInt(b.param) != b.rest) set(b.param, (float)b.rest);
     for (int &q : quiet_) q = 1 << 20;  // a project never opens with a button pressed
     rec_ = kRecOff;  // (Rec itself stays as it was saved: motion() starts it afresh)
     settling_ = false;
@@ -120,12 +119,25 @@ class SxlSynth : public mpc::Plugin {
     // The Preset knob: load the preset's sound (never on a project load).
     const int p = getInt(presetParam());
     if (p != preset_) {
-      preset_ = p;
-      loadPreset(p);
-      syncDrawing();
-      snapshot();  // the preset moved the knobs, not a hand
+      if (p >= factoryPresets()) {
+        loadMine(p - factoryPresets());  // (busy: again next block)
+      } else {
+        preset_ = p;
+        loadPreset(p);
+        if (movesFromPreset_) {  // they belonged to the sound that has just gone
+          mo_.keep();
+          mo_.clear();
+          const std::vector<float> d = motionDefaults();
+          for (int i : {kMPlay, kMSpeed, kMDepth}) set(moBase() + i, d[(size_t)i]);
+          movesFromPreset_ = false;
+        }
+        syncDrawing();
+        curveOn_ = false;
+        snapshot();  // the preset moved the knobs, not a hand
+      }
       redraw_ = true;
     }
+    myPresets();
     drawing();
     shapes(ctx.numFrames);
     motion(ctx);
@@ -296,6 +308,39 @@ class SxlSynth : public mpc::Plugin {
     else for (char ch : param(knob).name.substr(0, 6)) out += (char)std::toupper((unsigned char)ch);
     return true;
   }
+  // The user's presets: a slot, load or save, and a name. They are also on the
+  // Preset knob, after the factory ones.
+  enum { kMySlot = 0, kMyStore, kMyName, kNumMyParams };
+  int myBase() const { return shapeBase() + kNumShapeParams; }
+  virtual int factoryPresets() const = 0;
+  static void addMyNames(std::vector<std::string> &names) { for (int i = 1; i <= Shapes::kPresets; ++i) names.push_back("U" + std::to_string(i)); }
+  void addMyParams() {
+    using namespace mpc;
+    addParam(intParam("myslot", "My Preset", 1, Shapes::kPresets, 1));
+    addParam(choiceParam("mystore", "Load/Save", {"LOAD", "-", "SAVE"}, 1));
+    addParam(choiceParam("myname", "Name", {"AUTO", "Bass", "Sub", "Reese", "Roller", "Wobble", "Growl", "Rude", "Dark", "Dirty", "Heavy", "Stab",
+                                            "808", "Hoover", "Lead", "Weird", "Tune 1", "Tune 2", "Tune 3", "Tune 4"}, 0));
+    std::vector<std::string> ids;
+    for (int i = 0; i < numParams(); ++i) ids.push_back(param(i).id);
+    Shapes::get().open(ids);
+    opened_ = true;
+  }
+  static std::string myText(int slot) {
+    char n[UserPreset::kNameLen + 1];
+    std::string t = "U" + std::to_string(slot + 1) + " " + (Shapes::get().presetName(slot, n) ? n : "Empty");
+    return t.substr(0, 11);
+  }
+  bool formatMy(int k, float v, std::string &out) const {
+    if (k != kMySlot) return false;
+    out = myText(std::min(Shapes::kPresets, std::max(1, (int)std::lround(v))) - 1);
+    return true;
+  }
+  bool formatPreset(float v, std::string &out) const {
+    const int s = (int)std::lround(v) - factoryPresets();
+    if (s < 0) return false;
+    out = myText(std::min(Shapes::kPresets - 1, s));
+    return true;
+  }
   static std::vector<float> motionDefaults() { return {kRecOff, 3, kPlayLoop, 2, 100, 1}; }
   bool formatMotion(int k, float v, std::string &out) {
     if (k == kMDepth) { out = std::to_string((int)std::lround(v)) + "%"; return true; }
@@ -454,6 +499,7 @@ class SxlSynth : public mpc::Plugin {
       if (std::fabs(now - mo_.before[i]) < 1e-5f || !recordable(i)) continue;
       if (!mo_.recording || (rec_ == kRecListen && mo_.play < kPlayNote && !mo_.takingAny())) startRec();
       mo_.moved(i, mo_.before[i]);
+      movesFromPreset_ = false;  // now they are the player's own
       mo_.before[i] = now;
     }
   }
@@ -505,6 +551,7 @@ class SxlSynth : public mpc::Plugin {
       set(b + kUndo, 0.f);
       stopPass();
       mo_.swapUndo();
+      movesFromPreset_ = false;
       knobsToMoves();
     }
     if (!what) return;
@@ -528,6 +575,7 @@ class SxlSynth : public mpc::Plugin {
           if (work_[i].knob >= numParams() || (work_[i].knob >= 0 && !recordable(work_[i].knob))) mo_.lane[i].knob = -1;
         }
         mo_.newest = 0;
+        movesFromPreset_ = false;
         if (getInt(moBase() + kMPlay) == kPlayOff) set(moBase() + kMPlay, kPlayLoop);
         knobsToMoves();
       }
@@ -536,6 +584,64 @@ class SxlSynth : public mpc::Plugin {
     what_ = 0;
     redraw_ = true;
   }
+  // ---- the user's presets ----
+  bool inPreset(int i) const {  // everything but the buttons and what they point at
+    const int k = i - moBase();
+    return i != presetParam() && k != kRec && k != kMClear && i < shapeBase();
+  }
+  void loadMine(int slot) {
+    if (!Shapes::get().copy(slot, mine_)) return;
+    preset_ = factoryPresets() + slot;
+    set(presetParam(), (float)preset_);
+    if (!mine_.used) return;  // empty: the sound stays as it is
+    mo_.recording = false;
+    if (rec_ == kRecOn) set(moBase() + kRec, rec_ = kRecOff);
+    for (int i = 0; i < numParams(); ++i)
+      if (inPreset(i)) set(i, mine_.has[i] ? mine_.value[i] : param(i).def);
+    mo_.keep();
+    std::copy(mine_.lane, mine_.lane + Motion::kLanes, mo_.lane);
+    for (Motion::Lane &l : mo_.lane) if (l.knob >= numParams() || (l.knob >= 0 && !recordable(l.knob))) l.knob = -1;
+    mo_.newest = -1;
+    movesFromPreset_ = true;
+    std::copy(mine_.curve, mine_.curve + Motion::kPoints, curve_);
+    curveOn_ = mine_.curveOn;
+    syncDrawing();
+    snapshot();
+  }
+  void myPresets() {
+    const int b = myBase();
+    if (!whatMine_ && pressed({b + kMyStore, 1, 3})) whatMine_ = getInt(b + kMyStore) == 0 ? 2 : 1;
+    if (!whatMine_ || mo_.takingAny()) return;
+    const int slot = getInt(b + kMySlot) - 1;
+    if (whatMine_ == 2) {
+      preset_ = -1;
+      loadMine(slot);
+      if (preset_ < 0) { preset_ = getInt(presetParam()); return; }  // busy: next block
+    } else {
+      mine_ = UserPreset();
+      mine_.used = true;
+      nameMine(getInt(b + kMyName));
+      for (int i = 0; i < numParams(); ++i) if (inPreset(i)) { mine_.has[i] = true; mine_.value[i] = get(i); }
+      std::copy(mo_.lane, mo_.lane + Motion::kLanes, mine_.lane);
+      std::copy(curve_, curve_ + Motion::kPoints, mine_.curve);
+      mine_.curveOn = curveOn_;
+      if (!Shapes::get().store(slot, mine_)) return;
+      preset_ = factoryPresets() + slot;  // the Preset knob now shows it
+      set(presetParam(), (float)preset_);
+      movesFromPreset_ = true;
+    }
+    whatMine_ = 0;
+    set(b + kMyStore, 1.f);
+    redraw_ = true;
+  }
+  void nameMine(int choice) {  // AUTO: after the preset it started from
+    const int s = preset_ - factoryPresets();
+    if (choice > 0) std::strncpy(mine_.name, param(myBase() + kMyName).choices[(size_t)choice].c_str(), UserPreset::kNameLen);
+    else if (s < 0) std::strncpy(mine_.name, param(presetParam()).choices[(size_t)std::max(0, preset_)].c_str(), UserPreset::kNameLen);
+    else if (!Shapes::get().presetName(s, mine_.name)) std::strncpy(mine_.name, "Mine", UserPreset::kNameLen);
+    for (int i = UserPreset::kNameLen - 1; i > 0 && (mine_.name[i] == ' ' || !mine_.name[i]); --i) mine_.name[i] = 0;
+  }
+
   void stopPass() {
     if (mo_.recording) mo_.finish([this](int k) { return getNormalised(k); });
     if (rec_ == kRecOn) set(moBase() + kRec, rec_ = kRecOff);
@@ -826,7 +932,9 @@ class SxlSynth : public mpc::Plugin {
   Motion::Lane work_[Motion::kLanes];
   float curve_[Motion::kPoints] = {}, loadedCurve_[Motion::kPoints] = {};
   bool staged_ = false, stagedCurve_ = false, curveOn_ = false, settling_ = false;
-  int still_ = 0, quiet_[3] = {1 << 20, 1 << 20, 1 << 20}, what_ = 0;
+  int still_ = 0, quiet_[4] = {1 << 20, 1 << 20, 1 << 20, 1 << 20}, what_ = 0, whatMine_ = 0;
+  UserPreset mine_;
+  bool movesFromPreset_ = false, opened_ = false;
   int rec_ = kRecOff;
   uint32_t noteCount_ = 0, drawSeed_ = 1;
   double bpm_ = 120.0;
