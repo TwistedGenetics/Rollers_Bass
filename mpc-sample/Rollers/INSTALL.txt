@@ -1,0 +1,19 @@
+ROLLERS for the Akai MPC Sample  (test release, for MPC SXL)
+Twisted Genetics
+
+You need MPC SXL (mpcsxl.com) on your microSD card. Akai's own firmware takes effect plugins only.
+
+INSTALL
+1. Put the microSD card in your computer (or use SD Card Access on the MPC).
+2. Copy the folder "Twisted Genetics - VST - Rollers"
+   into  SXL/VST2 Plugins  on the card. Make the "VST2 Plugins" folder if it isn't there.
+   plugin.json must end up at:
+       SXL/VST2 Plugins/Twisted Genetics - VST - Rollers/plugin.json
+3. Eject the card safely, start SXL, and choose Rollers in the instrument selector of a track.
+Hold CHOP and press B1 to switch between the drawn screen and the plain list of controls.
+
+UPDATE: replace the folder.   REMOVE: delete the folder.
+
+Presets are on the last page (PRESET, K1).
+
+Save your project before trying it: a plugin that crashes can take SXL down with it.

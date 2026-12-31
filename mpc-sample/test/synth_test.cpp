@@ -1,0 +1,327 @@
+// Tests a built MPC Sample synth through its real VST2 entry point, the way
+// SXL and the MPC call it (44.1 kHz).  ./synth_test <plugin .so> [outdir]
+// Works for Rollers and Hoover: parameters are found by name.
+
+#include <dlfcn.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "mpc_vst2_abi.h"
+
+static const float SR = 44100.f;
+static int g_fail = 0, g_pass = 0;
+#define CHECK(ok, ...) do { if (ok) ++g_pass; else { ++g_fail; if (g_fail < 40) { printf("FAIL  "); printf(__VA_ARGS__); printf("\n"); } } } while (0)
+static VstTimeInfo g_time;
+static VstIntPtr host(AEffect *, VstInt32 op, VstInt32, VstIntPtr, void *, float) {
+  if (op == audioMasterVersion) return 2400;
+  if (op == audioMasterGetTime) return (VstIntPtr)&g_time;
+  return 0;
+}
+typedef AEffect *(*Entry)(audioMasterCallback);
+static Entry g_entry;
+typedef std::vector<float> Buf;  // interleaved stereo
+struct Ev { double t; int a, b, c; };
+
+struct Synth {
+  AEffect *e;
+  Synth() {
+    e = g_entry(host);
+    e->dispatcher(e, effOpen, 0, 0, nullptr, 0);
+    e->dispatcher(e, effSetSampleRate, 0, 0, nullptr, SR);
+    e->dispatcher(e, effSetBlockSize, 0, 512, nullptr, 0);
+    e->dispatcher(e, effSetProgram, 0, 0, nullptr, 0);
+    resume();
+    run(.02);  // the MPC has audio running before anyone touches a knob
+    preset0 = text(par("Preset"));
+  }
+  ~Synth() { e->dispatcher(e, effClose, 0, 0, nullptr, 0); }
+  void resume() { e->dispatcher(e, effMainsChanged, 0, 1, nullptr, 0); }
+  void suspend() { e->dispatcher(e, effMainsChanged, 0, 0, nullptr, 0); }
+  std::string name(int p) { char b[64] = {}; e->dispatcher(e, effGetParamName, p, 0, b, 0); return b; }
+  std::string text(int p) { char b[64] = {}; e->dispatcher(e, effGetParamDisplay, p, 0, b, 0); return b; }
+  int par(const char *n) { for (int i = 0; i < e->numParams; ++i) if (name(i) == n) return i; return -1; }
+  bool has(const char *n) { return par(n) >= 0; }
+  void set(const char *n, float v) { const int p = par(n); if (p >= 0) e->setParameter(e, p, v); }
+  // Set a knob to the position whose text is t.
+  void pick(const char *n, const char *t) {
+    const int p = par(n);
+    for (int i = 0; i <= 1200; ++i) { e->setParameter(e, p, i / 1200.f); if (text(p) == t) return; }
+    CHECK(false, "%s has no '%s'", n, t);
+  }
+  void send(int a, int b, int c, int off = 0) {
+    VstMidiEvent m = {}; m.type = kVstMidiType; m.byteSize = sizeof(m); m.deltaFrames = off;
+    m.midiData[0] = (char)a; m.midiData[1] = (char)b; m.midiData[2] = (char)c;
+    VstEvents ev = {}; ev.numEvents = 1; ev.events[0] = (VstEvent *)&m;
+    e->dispatcher(e, effProcessEvents, 0, 0, &ev, 0);
+  }
+  // Runs for `secs`; ev in time order; knob called before every block.
+  Buf run(double secs, std::vector<Ev> ev = {}, int block = 128, std::function<void(float)> knob = nullptr) {
+    const int N = (int)(secs * SR);
+    Buf o((size_t)N * 2);
+    std::vector<float> l(block), r(block);
+    size_t k = 0;
+    for (int p = 0; p < N; p += block) {
+      const int n = std::min(block, N - p);
+      if (knob) knob(p / SR);
+      for (; k < ev.size() && ev[k].t * SR < p + n; ++k) send(ev[k].a, ev[k].b, ev[k].c, std::max(0, (int)(ev[k].t * SR) - p));
+      std::fill(l.begin(), l.end(), 0.f); std::fill(r.begin(), r.end(), 0.f);
+      float *b[2] = {l.data(), r.data()};
+      e->processReplacing(e, b, b, n);
+      for (int i = 0; i < n; ++i) { o[2 * (p + i)] = l[i]; o[2 * (p + i) + 1] = r[i]; }
+    }
+    return o;
+  }
+  // A plain steady tone for measuring: sub or a single-pitch saw pair, dark.
+  void plain() {
+    pick("Preset", preset0.c_str()); run(0.01);
+    if (has("Blend")) { pick("Mode", "SUB"); set("Blend", 0); set("Drop", 0); set("Detune", 0); set("Drift", 0); set("Drive", 0); set("Crunch", 0); }
+    else { pick("Character", "REESE"); set("Detune", 0); pick("Dive", "0 st"); set("Chorus", 0); set("Drift", 0); set("Sub", 0); set("Drive", 0); }
+    set("Reso", 0); pick("Env Amt", "0%"); pick("Filter", "LP 24"); set("Sustain", 1); set("Velocity", 0); set("Glide", 0); pick("Play", "MONO");
+    set("Attack", .15f); set("Release", .3f);
+    run(0.1);
+  }
+  std::string preset0;
+};
+
+static uint32_t g_rng = 1;
+static float rnd() { g_rng = g_rng * 1664525u + 1013904223u; return (int32_t)g_rng / 2147483648.f; }
+static int ri(int n) { return std::min(n - 1, (int)((rnd() + 1.f) * .5f * n)); }
+static bool finite(const Buf &b) {
+  for (float x : b) { uint32_t u; memcpy(&u, &x, 4); if ((u & 0x7F800000u) == 0x7F800000u) return false; }
+  return true;
+}
+static float peak(const Buf &b, float t0 = 0, float t1 = 1e9f) {
+  float p = 0;
+  for (size_t i = (size_t)(t0 * SR) * 2; i < b.size() && i < (double)t1 * SR * 2; ++i) p = std::max(p, fabsf(b[i]));
+  return p;
+}
+static float rmsDb(const Buf &b, float t0, float t1) {
+  double s = 0; size_t n = 0;
+  for (size_t i = (size_t)(t0 * SR) * 2; i < b.size() && i < (size_t)(t1 * SR) * 2; ++i, ++n) s += (double)b[i] * b[i];
+  return 10.f * log10f((float)(s / std::max<size_t>(n, 1)) + 1e-14f);
+}
+static float dcOf(const Buf &b, float t0, float t1) {
+  double s = 0; size_t n = 0;
+  for (size_t i = (size_t)(t0 * SR) * 2; i < b.size() && i < (size_t)(t1 * SR) * 2; i += 2, ++n) s += b[i];
+  return fabsf((float)(s / std::max<size_t>(n, 1)));
+}
+// Click detector: the test chord has nothing above 250 Hz, so anything left
+// after three 4 kHz high-passes is a click or zipper noise.
+static float clickPeak(const Buf &b, float t0, float t1) {
+  const float a = 1.f - expf(-6.2831853f * 4000.f / SR);
+  float z[2][3] = {}, p = 0;
+  for (size_t i = 0; i < b.size() / 2; ++i)
+    for (int c = 0; c < 2; ++c) {
+      float x = b[2 * i + c];
+      for (int k = 0; k < 3; ++k) { z[c][k] += a * (x - z[c][k]); x -= z[c][k]; }
+      if (i > t0 * SR && i < t1 * SR) p = std::max(p, fabsf(x));
+    }
+  return p;
+}
+static float db(float x) { return 20.f * log10f(x + 1e-9f); }
+
+static void writeWav(const std::string &path, const Buf &b) {
+  FILE *f = fopen(path.c_str(), "wb");
+  if (!f) return;
+  auto w32 = [&](uint32_t v) { fwrite(&v, 4, 1, f); };
+  auto w16 = [&](uint16_t v) { fwrite(&v, 2, 1, f); };
+  const uint32_t n = (uint32_t)b.size() * 2;
+  fwrite("RIFF", 1, 4, f); w32(36 + n); fwrite("WAVEfmt ", 1, 8, f);
+  w32(16); w16(1); w16(2); w32((uint32_t)SR); w32((uint32_t)SR * 4); w16(4); w16(16);
+  fwrite("data", 1, 4, f); w32(n);
+  for (float x : b) w16((uint16_t)(int16_t)lrintf(std::max(-1.f, std::min(1.f, x)) * 32767.f));
+  fclose(f);
+}
+
+// Pitch by counting cycles (upward zero crossings of a low-passed signal).
+static double pitchOf(const Buf &b, double t0, double t1, double guess) {
+  const float a = 1.f - expf(-6.2831853f * (float)guess * 1.2f / SR);
+  float z[4] = {}, last = 0;
+  double first = -1, end = 0; int n = -1;
+  for (size_t i = 0; i < b.size() / 2 && i < t1 * SR; ++i) {
+    float x = b[2 * i];
+    for (float &s : z) { s += a * (x - s); x = s; }
+    if (i > t0 * SR && last <= 0 && x > 0) { const double at = i - x / (x - last); if (first < 0) first = at; end = at; ++n; }
+    last = x;
+  }
+  return n > 0 ? n * SR / (end - first) : 0;
+}
+static double cents(double f, double want) { return f > 0 ? 1200 * log2(f / want) : 9999; }
+static double hz(double note) { return 440 * pow(2, (note - 69) / 12); }
+
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  void *lib = dlopen(argv[1], RTLD_NOW);
+  if (!lib) { printf("%s\n", dlerror()); return 2; }
+  g_entry = (Entry)dlsym(lib, "VSTPluginMain");
+  const std::string outDir = argc > 2 ? argv[2] : "";
+  g_time.tempo = 174.0; g_time.flags = kVstTempoValid;
+
+  // 1) Tuning, octave, fine, bend, glide.
+  double worst = 0;
+  for (int note = 24; note <= 96; note += 6) {
+    Synth s; s.plain(); s.set("Cutoff", note > 72 ? 1.f : .7f);
+    const double c = cents(pitchOf(s.run(3, {{0, 0x90, note, 100}}), 1, 3, hz(note)), hz(note));
+    worst = std::max(worst, fabs(c));
+    CHECK(fabs(c) < 2, "note %d is %.1f cents out", note, c);
+  }
+  printf("\n1) Tuning C1 to C7: within %.2f cents\n", worst);
+  auto tone = [](std::function<void(Synth &)> f, std::vector<Ev> ev, double want, const char *what) {
+    Synth s; s.plain(); s.set("Cutoff", .7f); f(s);
+    const double c = cents(pitchOf(s.run(4, ev), 2, 4, hz(want)), hz(want));
+    CHECK(fabs(c) < 3, "%s: %.1f cents out", what, c);
+  };
+  tone([](Synth &s) { s.pick("Octave", "+1"); }, {{0, 0x90, 48, 100}}, 60, "Octave +1");
+  tone([](Synth &s) { s.pick("Fine", "+50 ct"); }, {{0, 0x90, 48, 100}}, 48.5, "Fine +50");
+  tone([](Synth &) {}, {{0, 0x90, 48, 100}, {.5, 0xE0, 127, 127}}, 50, "bend up 2");
+  tone([](Synth &s) { s.pick("Bend", "12 st"); }, {{0, 0x90, 48, 100}, {.5, 0xE0, 0, 0}}, 36, "bend down 12");
+  tone([](Synth &s) { s.set("Glide", 1); }, {{0, 0x90, 36, 100}, {.5, 0x90, 55, 100}}, 55, "glide lands");
+  tone([](Synth &s) { s.pick("Play", "LEGATO"); }, {{0, 0x90, 36, 100}, {.3, 0x90, 48, 100}, {.6, 0x80, 48, 0}}, 36, "back to the held note");
+  { Synth s; s.plain(); s.set("Cutoff", .7f); s.set("Glide", 1);
+    const Buf o = s.run(2.5, {{0, 0x90, 36, 100}, {.5, 0x90, 60, 100}});
+    const double mid = pitchOf(o, .9, 1.1, 200); CHECK(mid > hz(37) && mid < hz(59), "no glide: %.0f Hz halfway", mid); }
+
+  // 2) Stuck notes: a storm of notes, then everything let go.
+  std::vector<std::string> plays = {"MONO", "LEGATO"};
+  { Synth s; s.e->setParameter(s.e, s.par("Play"), 1.f); if (s.text(s.par("Play")) == "POLY") plays.push_back("POLY"); }
+  for (auto &pl : plays) for (int seed = 1; seed <= 6; ++seed) {
+    g_rng = seed * 104729;
+    Synth s; s.plain(); s.pick("Play", pl.c_str());
+    std::vector<Ev> ev; std::vector<int> held; bool pedal = false;
+    for (double t = 0; t < 6; t += .004 + .02 * (rnd() + 1)) {
+      const int what = ri(20);
+      if (what < 10) { const int n = 30 + ri(40); ev.push_back({t, 0x90, n, 1 + ri(127)}); held.push_back(n); }
+      else if (what < 18 && !held.empty()) { const int i = ri((int)held.size()); ev.push_back({t, ri(2) ? 0x80 : 0x90, held[i], 0}); held.erase(held.begin() + i); }
+      else if (what == 18) { pedal = !pedal; ev.push_back({t, 0xB0, 64, pedal ? 127 : 0}); }
+      else if (what == 19) ev.push_back({t, 0xE0, ri(128), ri(128)});
+    }
+    double t = 6.1;
+    if (seed % 3 == 0) ev.push_back({t, 0xB0, seed % 2 ? 123 : 120, 0});
+    else for (int n : held) ev.push_back({t += .001, 0x80, n, 0});
+    ev.push_back({t + .001, 0xB0, 64, 0});
+    const Buf o = s.run(9, ev, seed % 2 ? 128 : 37);
+    CHECK(peak(o, 1, 6) > .01f, "%s: silent", pl.c_str());
+    CHECK(peak(o, 8.5, 9) == 0.f, "%s seed %d: a note is stuck (%.4f)", pl.c_str(), seed, peak(o, 8.5, 9));
+  }
+  { Synth s; s.plain(); const Buf o = s.run(3, {{0, 0x90, 40, 100}, {1, 0x80, 40, 0}, {1.0001, 0x90, 40, 100}, {1.5, 0x80, 40, 0}});
+    CHECK(peak(o, 1.1, 1.4) > .01f && peak(o, 2.8, 3) == 0.f, "repeated note"); }
+
+  // 3) Clicks: dark low tone, energy above 4 kHz.
+  printf("\n3) Energy above 4 kHz on a dark low tone (dB peak)\n");
+  auto click = [](std::function<void(Synth &)> f, std::vector<Ev> ev, std::function<void(Synth &, float)> mv = nullptr) {
+    float w = 0;
+    for (int block : {64, 512}) {
+      Synth s; s.plain(); s.set("Cutoff", .25f); f(s); s.run(.3);
+      const Buf o = s.run(5, ev, block, [&](float t) { if (mv && t > 1.f) mv(s, t); });
+      w = std::max(w, clickPeak(o, .3f, 5.f) / std::max(.05f, peak(o)));
+    }
+    return db(w);
+  };
+  auto none = [](Synth &) {};
+  std::vector<Ev> hold = {{0, 0x90, 36, 100}}, line, over;
+  for (int i = 0; i < 24; ++i) { const int n = 33 + (i * 5) % 14; line.push_back({i * .2, 0x90, n, 60 + (i * 37) % 60}); line.push_back({i * .2 + .1, 0x80, n, 0}); }
+  for (int i = 0; i < 24; ++i) { const int n = 33 + (i * 5) % 14; over.push_back({i * .2, 0x90, n, 100}); if (i) over.push_back({i * .2 + .05, 0x80, 33 + ((i - 1) * 5) % 14, 0}); }
+  auto tri = [](float t) { const float p = fmodf(t, 2.f); return p < 1.f ? p : 2.f - p; };
+  struct { std::string n; float v; } rows[] = {
+      {"held note", click(none, hold)},
+      {"short notes", click(none, line)},
+      {"overlapping notes, mono", click(none, over)},
+      {"overlapping notes, legato", click([](Synth &s) { s.pick("Play", "LEGATO"); }, over)},
+      {"Cutoff swept", click(none, hold, [&](Synth &s, float t) { s.set("Cutoff", .4f * tri(t)); })},
+      {"Volume swept", click(none, hold, [&](Synth &s, float t) { s.set("Volume", tri(t)); })},
+      {"Reso swept", click(none, hold, [&](Synth &s, float t) { s.set("Reso", tri(t)); })},
+      {"Bend moved", click(none, hold, [&](Synth &s, float t) { if (fmodf(t, .2f) < .003f) s.send(0xE0, 0, ri(128)); })},
+      {"Drive swept", click(none, hold, [&](Synth &s, float t) { s.set("Drive", tri(t)); })},
+      {plays.size() > 2 ? "poly, stealing voices" : "legato, fast", click([&](Synth &s) { s.pick("Play", plays.back().c_str()); }, over)},
+  };
+  for (auto &r : rows) { printf("   %-28s %6.1f\n", r.n.c_str(), r.v); CHECK(r.v < -44.f, "%s clicks: %.1f dB", r.n.c_str(), r.v); }
+
+  // 3b) Hoover: Character changes, and the Reese's sub keeps its level
+  // whatever Drive and Cutoff do.
+  if (outDir != "-" && Synth().has("Character")) {
+    const float c = click(none, hold, [&](Synth &s, float t) { if (fmodf(t, .25f) < .012f) s.set("Character", (int)(t * 4) % 4 / 3.f); });
+    printf("   %-28s %6.1f\n", "Character changed", c); CHECK(c < -44.f, "Character clicks: %.1f dB", c);
+    auto subLevel = [](float drive, float cut) {
+      Synth s; s.plain(); s.set("Sub", .6f); s.set("Drive", drive); s.set("Cutoff", cut); s.set("Volume", .5f);
+      const Buf o = s.run(3, {{0, 0x90, 48, 100}});  // sub at C2, 65.4 Hz
+      double re = 0, im = 0; const double w = 2 * M_PI * hz(36) / SR; int n = 0;
+      for (size_t i = (size_t)SR; i < o.size() / 2; ++i, ++n) { re += o[2 * i] * cos(w * i); im += o[2 * i] * sin(w * i); }
+      return db((float)(2 * sqrt(re * re + im * im) / n));
+    };
+    const float a = subLevel(0, .3f), b = subLevel(1, .3f), d = subLevel(1, 1), e = subLevel(0, 0);
+    printf("   Reese sub level: %.1f dB clean, %.1f full Drive, %.1f Drive and filter open, %.1f filter shut\n", a, b, d, e);
+    CHECK(fabsf(a - b) < .5f && fabsf(a - d) < .5f && fabsf(a - e) < .5f, "the Reese sub changes level");
+  }
+
+  // 4) Presets.
+  std::vector<std::string> names; std::vector<float> lev;
+  { Synth s; for (int i = 0; i < s.e->numPrograms; ++i) { char b[64] = {}; s.e->dispatcher(s.e, effGetProgramNameIndexed, i, -1, b, 0); names.push_back(b); } }
+  CHECK(names.size() == 16, "%d presets", (int)names.size());
+  std::vector<Ev> riff;
+  { const int n[] = {33, 33, 36, 33, 40, 38, 33, 31}; const float len[] = {.3f, .12f, .25f, .3f, .15f, .3f, .3f, .5f};
+    double t = 0; for (int r = 0; r < 2; ++r) for (int i = 0; i < 8; ++i) { riff.push_back({t, 0x90, n[i], 80 + (i % 3) * 20}); riff.push_back({t + len[i] * .9, 0x80, n[i], 0}); t += .345; } }
+  printf("\n4) Presets, a 174 BPM bassline (dB)\n   %-12s %7s %7s\n", "", "loud", "peak");
+  for (size_t p = 0; p < names.size(); ++p) {
+    Synth s; const int kp = s.par("Preset");
+    s.e->setParameter(s.e, kp, p / 15.f); s.run(.05);
+    CHECK(s.text(kp) == names[p], "Preset knob shows %s, program is %s", s.text(kp).c_str(), names[p].c_str());
+    Synth q; q.e->dispatcher(q.e, effSetProgram, 0, (VstIntPtr)p, nullptr, 0); q.run(.05);
+    for (int i = 0; i < s.e->numParams; ++i) CHECK(s.text(i) == q.text(i), "%s: %s differs between the knob and the preset menu", names[p].c_str(), s.name(i).c_str());
+    const Buf o = s.run(7, riff);
+    float l = -99;  // the loudest 100 ms: fair to plucks and long notes alike
+    for (float t = 0; t < 5.4f; t += .05f) l = std::max(l, rmsDb(o, t, t + .1f));
+    lev.push_back(l);
+    printf("   %-12s %7.1f %7.1f\n", names[p].c_str(), l, db(peak(o)));
+    CHECK(finite(o) && peak(o) <= .971f, "%s peak %.3f", names[p].c_str(), peak(o));
+    bool mono = true; for (size_t i = 0; i < o.size(); i += 2) mono = mono && o[i] == o[i + 1];
+    CHECK(mono, "%s: left and right differ", names[p].c_str());
+    CHECK(fabsf(dcOf(o, 0, 5.5f)) < .01f, "%s DC %.4f", names[p].c_str(), dcOf(o, 0, 5.5f));
+    if (!outDir.empty()) { char b[8]; snprintf(b, 8, "%02d ", (int)p + 1); writeWav(outDir + "/" + b + names[p] + ".wav", o); }
+  }
+  const float spread = *std::max_element(lev.begin(), lev.end()) - *std::min_element(lev.begin(), lev.end());
+  printf("   spread %.1f dB\n", spread);
+  CHECK(spread < 3.f, "preset levels spread %.1f dB", spread);
+
+  // 5) A project keeps an edited preset (loading it must not reset the edits).
+  {
+    Synth s; s.e->setParameter(s.e, s.par("Preset"), 5 / 15.f); s.run(.05);
+    s.set("Cutoff", .37f); s.set("Attack", .5f); s.run(.05);
+    void *c = nullptr; const VstIntPtr n = s.e->dispatcher(s.e, effGetChunk, 0, 0, &c, 0);
+    std::vector<char> keep((char *)c, (char *)c + n);
+    Synth q; q.run(.05); q.e->dispatcher(q.e, effSetChunk, 0, n, keep.data(), 0); q.run(.2); q.suspend(); q.resume(); q.run(.2);
+    for (int i = 0; i < s.e->numParams; ++i) CHECK(s.text(i) == q.text(i), "project reload: %s is %s, was %s", s.name(i).c_str(), q.text(i).c_str(), s.text(i).c_str());
+    // the host's nudge of parameter 0 on every load changes nothing
+    const float v = q.e->getParameter(q.e, 0); q.e->setParameter(q.e, 0, 1.f); q.e->setParameter(q.e, 0, v); q.run(.05);
+    CHECK(q.text(0) == s.text(0) && q.text(2) == s.text(2), "the parameter 0 nudge changed the sound");
+  }
+
+  // 6) Anything goes: random knobs and notes stay bounded.
+  for (int seed = 1; seed <= 10; ++seed) {
+    g_rng = seed * 7919; Synth s; int n = 0; std::vector<Ev> ev;
+    for (double t = 0; t < 20; t += .05) ev.push_back({t, 0x90, ri(128), ri(128)});
+    const Buf o = s.run(20, ev, seed % 2 ? 33 : 256, [&](float) { if (++n % 5 == 0) s.e->setParameter(s.e, ri(s.e->numParams), (rnd() + 1) * .5f); });
+    CHECK(finite(o) && peak(o) <= .971f, "random: peak %.2f", peak(o));
+  }
+
+  // 7) The screen: names and values short enough for big text.
+  { Synth s; for (int p = 0; p < s.e->numParams; ++p) { CHECK(s.name(p).size() <= 9, "name %s", s.name(p).c_str());
+      for (int i = 0; i <= 200; ++i) { s.e->setParameter(s.e, p, i / 200.f); const std::string t = s.text(p); CHECK(!t.empty() && t.size() <= (s.name(p) == "Preset" ? 11u : 8u), "%s: %s", s.name(p).c_str(), t.c_str()); } } }
+
+  // 8) CPU, worst preset with the most voices it can have.
+  { double w = 0; std::string who;
+    for (size_t p = 0; p < names.size(); ++p) { Synth s; s.e->setParameter(s.e, s.par("Preset"), p / 15.f); s.run(.05); if (plays.size() > 2) s.pick("Play", "POLY"); s.set("Drive", 1); s.set("Crunch", 1);
+      const auto a = std::chrono::steady_clock::now(); s.run(6, {{0, 0x90, 36, 100}, {0, 0x90, 43, 100}, {0, 0x90, 48, 100}, {0, 0x90, 55, 100}});
+      const double pc = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() / 6 * 100; if (pc > w) { w = pc; who = names[p]; } }
+    printf("\n8) CPU: worst %.2f %% of real time on this machine (%s)\n", w, who.c_str()); }
+
+  printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
+  return g_fail ? 1 : 0;
+}

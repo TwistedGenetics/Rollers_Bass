@@ -1,0 +1,15 @@
+{
+  "name": "Rollers",
+  "manufacturer": "Twisted Genetics",
+  "version": "0.1.0",
+  "format": "vst2",
+  "kind": "instrument",
+  "uid": "TGrl",
+  "category": "Synth",
+  "numInputs": 0,
+  "numOutputs": 2,
+  "file32": "VST/rollers-arm32.so",
+  "file64": "VST/rollers-arm64.so",
+  "description": "Jungle and drum & bass bass: clean sub, moving Reese, pitch drop, crunch.",
+  "license": "BSD-3-Clause"
+}
