@@ -1,0 +1,31 @@
+WARP for the Akai MPC Sample  (proof of concept)
+Twisted Genetics
+
+You need: MPC Sample firmware 1.4.0 or later, a microSD card, a USB cable.
+
+INSTALL
+1. Put the microSD card in the MPC Sample and connect it to the computer by USB.
+2. On the MPC Sample open MIDI Config. In "Dev Enhancements (Beta)" turn on
+   Dev Enhancements (Beta), then Custom Plug-In Support. (Once only.)
+3. From the Project screen enter SD Card Access mode.
+   The card appears as a drive on the computer.
+4. At the top level of the card, make a folder named exactly:  VST2 Plugins
+5. Copy the whole folder  "Twisted Genetics - VST - Warp"  into it.
+   Don't rename it. It should end up as:
+       VST2 Plugins/Twisted Genetics - VST - Warp/plugin.json
+6. Eject the card on the computer FIRST, then leave SD Card Access mode.
+7. Warp is at the bottom of the FX Select list, as a Knob FX.
+
+UPDATE: same steps, replacing the old folder.
+REMOVE: delete the folder the same way.
+
+KNOBS
+  K1 Morph     K2 Freq     K3 Warp (how extreme)
+  SHIFT:  K1 Shape     K2 Motion     K3 Drive
+
+START HERE
+  Put it on a bass, Shape RIP, and turn Morph. Then set Motion to 1/4 and
+  press play. The sub (under 100 Hz) is left alone.
+
+Save your project before trying it: a plugin that crashes can take the MPC
+down with it.
