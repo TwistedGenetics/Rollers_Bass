@@ -100,6 +100,8 @@ class SxlSynth : public mpc::Plugin {
     for (int &q : quiet_) q = 1 << 20;  // a project never opens with a button pressed
     rec_ = kRecOff;  // (Rec itself stays as it was saved: motion() starts it afresh)
     settling_ = false;
+    what_ = 0;
+    whatMine_ = 0;
     readMotion();
     stack_.clear();
     pedal_ = false;
@@ -301,6 +303,7 @@ class SxlSynth : public mpc::Plugin {
     addParam(choiceParam("undo", "Undo", {"-", "UNDO"}, 0));
   }
   bool formatShape(int k, float v, std::string &out) const {
+    if (k == kStore && what_) { out = what_ == 1 ? "SAVE" : "LOAD"; return true; }
     if (k != kSlot) return false;
     const int s = std::min(Shapes::kSlots, std::max(1, (int)std::lround(v))), knob = Shapes::get().knob(s - 1);
     out = std::to_string(s) + " ";
@@ -331,6 +334,7 @@ class SxlSynth : public mpc::Plugin {
     return t.substr(0, 11);
   }
   bool formatMy(int k, float v, std::string &out) const {
+    if (k == kMyStore && whatMine_) { out = whatMine_ == 1 ? "SAVE" : "LOAD"; return true; }
     if (k != kMySlot) return false;
     out = myText(std::min(Shapes::kPresets, std::max(1, (int)std::lround(v))) - 1);
     return true;
@@ -545,7 +549,10 @@ class SxlSynth : public mpc::Plugin {
   void shapes(int frames) {
     for (int &q : quiet_) if (q < 1 << 20) q += frames;
     const int b = shapeBase();
-    if (!what_ && pressed({b + kStore, 1, 1})) what_ = getInt(b + kStore) == 0 ? 2 : 1;
+    if (pressed({b + kStore, 1, 1})) {  // the knob springs back now; the text shows the job until it is done
+      if (!what_) what_ = getInt(b + kStore) == 0 ? 2 : 1;
+      set(b + kStore, 1.f);
+    }
     const int what = what_;
     if (pressed({b + kUndo, 0, 2})) {
       set(b + kUndo, 0.f);
@@ -580,7 +587,6 @@ class SxlSynth : public mpc::Plugin {
         knobsToMoves();
       }
     }
-    set(b + kStore, 1.f);
     what_ = 0;
     redraw_ = true;
   }
@@ -610,7 +616,10 @@ class SxlSynth : public mpc::Plugin {
   }
   void myPresets() {
     const int b = myBase();
-    if (!whatMine_ && pressed({b + kMyStore, 1, 3})) whatMine_ = getInt(b + kMyStore) == 0 ? 2 : 1;
+    if (pressed({b + kMyStore, 1, 3})) {
+      if (!whatMine_) whatMine_ = getInt(b + kMyStore) == 0 ? 2 : 1;
+      set(b + kMyStore, 1.f);
+    }
     if (!whatMine_ || mo_.takingAny()) return;
     const int slot = getInt(b + kMySlot) - 1;
     if (whatMine_ == 2) {
@@ -631,7 +640,6 @@ class SxlSynth : public mpc::Plugin {
       movesFromPreset_ = true;
     }
     whatMine_ = 0;
-    set(b + kMyStore, 1.f);
     redraw_ = true;
   }
   void nameMine(int choice) {  // AUTO: after the preset it started from
@@ -932,7 +940,8 @@ class SxlSynth : public mpc::Plugin {
   Motion::Lane work_[Motion::kLanes];
   float curve_[Motion::kPoints] = {}, loadedCurve_[Motion::kPoints] = {};
   bool staged_ = false, stagedCurve_ = false, curveOn_ = false, settling_ = false;
-  int still_ = 0, quiet_[4] = {1 << 20, 1 << 20, 1 << 20, 1 << 20}, what_ = 0, whatMine_ = 0;
+  int still_ = 0, quiet_[4] = {1 << 20, 1 << 20, 1 << 20, 1 << 20};
+  std::atomic<int> what_{0}, whatMine_{0};  // 1 save, 2 load
   UserPreset mine_;
   bool movesFromPreset_ = false, opened_ = false;
   int rec_ = kRecOff;
