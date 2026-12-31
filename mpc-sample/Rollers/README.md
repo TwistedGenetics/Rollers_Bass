@@ -12,13 +12,17 @@ Install steps: [INSTALL.txt](INSTALL.txt) (also in the zip). The package has the
 |---|---|---|---|
 | 1 MAIN | Blend | Detune | Cutoff |
 | 4 DIRT | Mode | Drive | Crunch |
-| 5 FILTER | Reso | Env Amt | Env Decay |
-| 6 PITCH DROP | Drop | Drop Time | Sub |
-| 7 REESE | Voices | Drift | Filter |
-| 8 AMP | Attack | Decay | Sustain |
-| 9 AMP 2 | Release | Velocity | Volume |
-| 10 PLAY | Glide | Play | Bend |
-| 11 PRESET | Preset | Octave | Fine |
+| 5 DIRT 2 | Type | Bite | Growl |
+| 6 WEIGHT | Squash | Sub Level | Sub Dirt |
+| 7 FILTER | Reso | Env Amt | Env Vel |
+| 8 FILTER ENV | F Attack | F Decay | F Sustain |
+| 9 FILTER MORE | F Release | Key Track | F Trig |
+| 10 PITCH DROP | Drop | Drop Time | Sub |
+| 11 REESE | Voices | Drift | Filter |
+| 12 AMP | Attack | Decay | Sustain |
+| 13 AMP 2 | Release | Velocity | Volume |
+| 14 PLAY | Glide | Play | Bend |
+| 15 PRESET | Preset | Octave | Fine |
 
 - **Mode**: SUB, REESE, SUB+RS, HOOVER, as on the synths. In REESE mode **Blend** is the engine's tone control.
 - **Drop** and **Drop Time** are the engine's pitch drop (808 thuds and glides).
@@ -26,7 +30,21 @@ Install steps: [INSTALL.txt](INSTALL.txt) (also in the zip). The package has the
 - **Velocity** sets how much playing harder raises the level and opens the filter. Pitch bend, sustain pedal and all-notes-off are supported.
 - The output is mono (left and right identical) and can't go over full scale.
 
-**Engine**: the fuller NTS-1 mkII version, with the clean band-limited saws from the `bandlimited-osc` branch (`engine/rollers.h`). The only change to it is the sample rate. The NTS-1 and microKORG 2 units don't use this copy and are unchanged. Envelopes, filter, glide and presets are in `shared/sxl_synth.h`, the same file for Rollers and Hoover.
+**Engine**: the fuller NTS-1 mkII version, with the clean band-limited saws from the `bandlimited-osc` branch (`engine/rollers.h`). Reworked for the MPC in v0.4.0 (see above). The NTS-1 and microKORG 2 units don't use this copy and are unchanged. Envelopes, filter, glide and presets are in `shared/sxl_synth.h`, the same file for Rollers and Hoover.
+
+## Rough, squashed and subby (new in v0.4.0)
+
+- **Blend**: even steps in loudness. Up to 50 % the grit comes up under a full sub; above that the sub fades out.
+- **Drive** hits the raw saws, with four types: WARM, HARD, FOLD, FUZZ. **Crunch** goes from 22 kHz and 7 bits down to 1.4 kHz and 2. Both also work in SUB mode.
+- **Bite** is a growling peak around 1.1 kHz. **Growl** ducks every other cycle, for a rasp an octave down.
+- **Squash** levels the sub and the grit separately, hard, then clips them together: every note comes out the same size.
+- **Sub Level** (50 % is normal, 100 % is 6 dB up; no effect in REESE mode, which has no separate sub) and **Sub Dirt**, which adds harmonics so the sub is heard on small speakers. The sub goes round the filter, so Cutoff never thins it.
+- Presets 25-32 are built on these.
+- **Projects saved with Rollers v0.1 to v0.3 will sound different.** The NTS-1 and microKORG 2 units are unchanged.
+
+## Filter envelope
+
+F Attack, F Decay, F Sustain and F Release shape it; **Env Amt** is how far it moves the filter, up or down. **Env Vel** is how much playing harder opens it. **Key Track** makes the filter follow the note. **F Trig**: AS PLAY restarts it with each new note, EVERY also on overlapping LEGATO notes. FILT ENV in the MATRIX sends the same envelope anywhere else.
 
 ## Recording knob moves
 
@@ -50,12 +68,12 @@ Install steps: [INSTALL.txt](INSTALL.txt) (also in the zip). The package has the
 
 | Page | K1 | K2 | K3 |
 |---|---|---|---|
-| 12 LFO 1, 13 LFO 2 | Shape | Rate | Run |
-| 14 LFO EXTRA | L1 Phase | L2 Phase | Fade In |
-| 15 DRAW | Step | Level | Pen |
-| 16 DRAW SHAPE | Template | Steps | Smooth |
-| 17 DRAW SPEED | D Rate | D Run | D Phase |
-| 18-23 MATRIX 1-6 | Source | Dest | Amount |
+| 16 LFO 1, 17 LFO 2 | Shape | Rate | Run |
+| 18 LFO EXTRA | L1 Phase | L2 Phase | Fade In |
+| 19 DRAW | Step | Level | Pen |
+| 20 DRAW SHAPE | Template | Steps | Smooth |
+| 21 DRAW SPEED | D Rate | D Run | D Phase |
+| 22-27 MATRIX 1-6 | Source | Dest | Amount |
 
 Nothing moves until a MATRIX page has a source, a destination and an amount. Presets 17-24 are set up already.
 
@@ -85,19 +103,21 @@ Save your project first.
 - [ ] **Loads** in SXL's instrument selector.
 - [ ] **Screen**: three big controls a page. Do K1, K2 and K3 move the three shown? Then CHOP + B1 for the plain pages: same three per page?
 - [ ] **Tuning** against a sample you know is in tune.
-- [ ] **Presets**: step through all 24 (page 11, K1). Similar loudness, no clicks between them.
+- [ ] **Presets**: step through all 32 (page 15, K1). Similar loudness, no clicks between them.
 - [ ] **Sub stays clean**: mode SUB+RS, Drive and Crunch at 100: the top gets filthy, the sub doesn't.
 - [ ] **No stuck notes**: play fast overlapping pads, then let go of everything.
+- [ ] **Rough ones**: presets 25-32. Turn Drive, Crunch and Squash end to end: enough at the top, and does the sub hold?
+- [ ] **Filter envelope**: Env Amt up, F Attack up: does each note open slowly?
 - [ ] **LFO**: preset Wobble 1/8, then Slow Sweep with the song playing: in time?
-- [ ] **Drawing**: preset Drawn Growl, page 15: is the drawing shown? Pen DRAW, turn Step: does it paint?
+- [ ] **Drawing**: preset Drawn Growl, page 19: is the drawing shown? Pen DRAW, turn Step: does it paint?
 - [ ] **Recording**: Length 2 BARS, Rec ARM, song playing, move Cutoff on page 1: does it loop in time? Then save and reload.
-- [ ] **23 pages**: can you reach MATRIX 6?
+- [ ] **27 pages**: can you reach MATRIX 6?
 - [ ] **CPU**: a full pattern with the busiest preset: no crackles.
 - [ ] **Save and reload** the project: an edited sound comes back as you left it.
 
 ## CPU
 
-At most 0.3 % of real time on a Cortex-A78. The MPC Sample's processor is much slower; only the hardware test gives the real figure.
+At most 0.8 % of real time on a Cortex-A78. The MPC Sample's processor is much slower; only the hardware test gives the real figure.
 
 ## Building
 

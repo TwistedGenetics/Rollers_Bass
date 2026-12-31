@@ -87,7 +87,7 @@ struct Synth {
   // A plain steady tone for measuring: sub or a single-pitch saw pair, dark.
   void plain() {
     pick("Preset", preset0.c_str()); run(0.01);
-    if (has("Blend")) { pick("Mode", "SUB"); set("Blend", 0); set("Drop", 0); set("Detune", 0); set("Drift", 0); set("Drive", 0); set("Crunch", 0); }
+    if (has("Blend")) { pick("Mode", "SUB"); set("Blend", 0); set("Drop", 0); set("Detune", 0); set("Drift", 0); set("Drive", 0); set("Crunch", 0); set("Squash", 0); set("Bite", 0); set("Growl", 0); set("Sub Dirt", 0); }
     else { pick("Character", "REESE"); set("Detune", 0); pick("Dive", "0 st"); set("Chorus", 0); set("Drift", 0); set("Sub", 0); set("Drive", 0); }
     set("Reso", 0); pick("Env Amt", "0%"); pick("Filter", "LP 24"); set("Sustain", 1); set("Velocity", 0); set("Glide", 0); pick("Play", "MONO");
     set("Attack", .15f); set("Release", .3f);
@@ -269,7 +269,7 @@ int main(int argc, char **argv) {
   // 4) Presets.
   std::vector<std::string> names; std::vector<float> lev;
   { Synth s; for (int i = 0; i < s.e->numPrograms; ++i) { char b[64] = {}; s.e->dispatcher(s.e, effGetProgramNameIndexed, i, -1, b, 0); names.push_back(b); } }
-  CHECK(names.size() == 24, "%d presets", (int)names.size());
+  CHECK(names.size() == (Synth().has("Blend") ? 32u : 24u), "%d presets", (int)names.size());
   std::vector<Ev> riff;
   { const int n[] = {33, 33, 36, 33, 40, 38, 33, 31}; const float len[] = {.3f, .12f, .25f, .3f, .15f, .3f, .3f, .5f};
     double t = 0; for (int r = 0; r < 2; ++r) for (int i = 0; i < 8; ++i) { riff.push_back({t, 0x90, n[i], 80 + (i % 3) * 20}); riff.push_back({t + len[i] * .9, 0x80, n[i], 0}); t += .345; } }
@@ -501,6 +501,49 @@ int main(int argc, char **argv) {
       CHECK(s.text(s.par("Rec")) == "6 KNOBS", "six knobs: %s", s.text(s.par("Rec")).c_str());
       const auto a = std::chrono::steady_clock::now(); const Buf o = s.run(6, hold); const double pc = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() / 6 * 100;
       CHECK(finite(o) && peak(o) <= .971f, "six knobs: peak %.2f", peak(o)); printf("   CPU with six moves playing: %.2f %%\n", pc); }
+  }
+
+  // 11) The filter envelope, read through the matrix: FILT ENV on VOLUME is its shape.
+  {
+    auto env = [&](std::function<void(Synth &)> f, std::vector<Ev> ev) {
+      Synth s; s.plain(); s.set("Cutoff", 1); s.set("Attack", 0); s.pick("Release", "8.0 s"); s.pick("Source 1", "FILT ENV"); s.pick("Dest 1", "VOLUME"); s.set("Amount 1", 1); f(s); s.run(.05);
+      return s.run(4, ev); };
+    auto at = [](const Buf &o, float t) { return powf(10, rmsDb(o, t - .02f, t + .02f) / 20); };
+    float atk = 0;
+    auto sus = [&](Synth &s) { s.set("F Attack", .61f); atk = (float)atof(s.text(s.par("F Attack")).c_str()) * .001f; s.set("F Decay", .4f); s.set("F Sustain", .5f); s.pick("F Release", "50 ms"); };
+    { const Buf o = env(sus, {{0, 0x90, 84, 100}, {2.5, 0x80, 84, 0}}); const float top = at(o, atk) / .98f;
+      printf("\n11) Filter envelope: %.2f halfway up its attack, %.2f held at 50 %%, %.4f after a 50 ms release\n", at(o, atk / 2) / top, at(o, 2.3f) / top, at(o, 3.f) / top);
+      CHECK(fabsf(at(o, atk / 2) / top - .5f) < .04f, "F Attack"); CHECK(fabsf(at(o, 2.3f) / top - .5f) < .04f, "F Sustain"); CHECK(at(o, 3.f) / top < .01f, "F Release"); }
+    for (int every = 0; every < 2; ++every) {
+      const Buf o = env([&](Synth &s) { s.pick("Play", "LEGATO"); s.set("F Attack", 0); s.set("F Decay", .5f); s.set("F Sustain", 0); s.pick("F Trig", every ? "EVERY" : "AS PLAY"); }, {{0, 0x90, 84, 100}, {1.5, 0x90, 86, 100}});
+      CHECK((at(o, 1.53f) > 3 * at(o, 1.45f)) == (every == 1), "F Trig %d: %.3f then %.3f", every, at(o, 1.45f), at(o, 1.53f)); }
+    { float v[2]; for (int k = 0; k < 2; ++k) { Synth s; s.plain(); s.set("Cutoff", .3f); s.set("Key Track", (float)k); s.run(.3); if (s.has("Blend")) { s.pick("Mode", "REESE"); s.set("Blend", 1); s.run(.05); } v[k] = rmsDb(s.run(1, {{0, 0x90, 72, 100}}), .5, 1); }
+      CHECK(v[1] > v[0] + 3, "Key Track: %.1f and %.1f dB", v[0], v[1]); }
+    const float c = click([](Synth &s) { s.set("F Attack", .27f); s.set("F Sustain", .4f); s.pick("Env Amt", "+30%"); s.pick("F Trig", "EVERY"); }, line);
+    printf("   short notes through it %.1f dB above 4 kHz\n", c); CHECK(c < -44, "the filter envelope clicks: %.1f", c);
+  }
+
+  // 12) Rollers: every stretch of a knob does something, and the sub holds still.
+  if (Synth().has("Growl")) {
+    printf("\n12) Rollers' knobs: change in the sound per step (dB), sub level\n");
+    auto tone1 = [](const Buf &o, double f) { double re = 0, im = 0; int n = 0; for (size_t i = (size_t)SR; i < o.size() / 2; ++i, ++n) { const double w = 2 * M_PI * f / SR; re += o[2 * i] * cos(w * i); im += o[2 * i] * sin(w * i); } return db((float)(2 * sqrt(re * re + im * im) / n)); };
+    for (const char *mode : {"SUB+RS", "SUB"}) for (const char *k : {"Blend", "Drive", "Crunch", "Bite", "Growl", "Squash", "Sub Dirt"}) {
+      const bool sub = std::string(mode) == "SUB"; Buf was; printf("   %-7s%-9s", mode, k); float lo = 99, hi = -99;
+      for (int i = 0; i <= 5; ++i) {
+        Synth s; s.plain(); s.pick("Mode", mode); s.set("Cutoff", 1); s.set("Volume", .4f); s.set("Detune", .3f); s.set("Blend", sub ? 0 : .4f); s.pick("Sub Level", "50%"); s.set(k, i / 5.f); s.run(.1);
+        const Buf o = s.run(3, {{0, 0x90, 45, 100}});
+        if (i) { Buf d = o; for (size_t j = 0; j < d.size(); ++j) d[j] -= was[j]; const float ch = rmsDb(d, 1, 3) - rmsDb(o, 1, 3); printf(" %6.1f", ch);
+          CHECK(ch > -36, "%s %s does nothing from %d to %d %% (%.1f dB)", mode, k, i * 20 - 20, i * 20, ch); }
+        const float t = tone1(o, hz(45)); lo = std::min(lo, t); hi = std::max(hi, t); was = o;
+      }
+      printf("   sub %.1f to %.1f\n", lo, hi);
+      if (std::string(k) != "Blend") CHECK(hi - lo < 3.5f, "%s %s moves the sub by %.1f dB", mode, k, hi - lo);
+    }
+    for (const char *k : {"Blend", "Bite", "Growl", "Squash", "Sub Dirt", "Sub Level"}) {
+      const float c = click(none, hold, [&](Synth &s, float t) { s.set(k, tri(t)); }); printf("   %-9s swept %6.1f dB above 4 kHz\n", k, c); CHECK(c < -44 || !strcmp(k, "Bite") || !strcmp(k, "Growl"), "%s clicks: %.1f", k, c); }
+    // three notes at very different velocities come out alike when squashed
+    float sp[2]; for (int q = 0; q < 2; ++q) { Synth s; s.plain(); s.set("Velocity", 1); s.set("Squash", (float)q); s.set("Volume", .4f); s.run(.1); const Buf o = s.run(3, {{0, 0x90, 45, 50}, {.9, 0x80, 45, 0}, {1.5, 0x90, 45, 127}}); sp[q] = rmsDb(o, 2, 2.8f) - rmsDb(o, .3f, .8f); }
+    printf("   soft to hard note: %.1f dB, squashed %.1f dB\n", sp[0], sp[1]); CHECK(sp[1] < .5f * sp[0], "Squash doesn't level the notes");
   }
 
   printf("\n%d checks passed, %d failed\n", g_pass, g_fail);

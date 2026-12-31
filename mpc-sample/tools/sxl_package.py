@@ -172,8 +172,9 @@ def main():
     pages = json.loads((proj / "pages.json").read_text())
     folder = f"{man['manufacturer']} - VST - {man['name']}"
     built = proj / "build" / folder
-    # MOTION pages are the last parameters, but come early; the drawn steps before them have no page of their own
-    motion = [t for t in pages if t.startswith("MOTION")]
+    # a page marked + has parameters added later, from the end of the list; the drawn steps before them have no page
+    motion = [t[1:] for t in pages if t[0] == "+"]
+    pages = [t.lstrip("+") for t in pages]
     first = (len(pages) - len(motion)) * 3
     order = iter(range(first))
     late = iter(range(first + STEPS, len(params)))

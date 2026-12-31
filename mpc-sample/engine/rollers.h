@@ -1,6 +1,11 @@
 #pragma once
 // MPC Sample copy of core/rollers.h from the bandlimited-osc branch (dbbee01).
-// The only change: the sample rate is a define (the synths run at 48 kHz, the MPC at 44.1).
+// Changed for the MPC (the NTS-1 and microKORG 2 units don't use this copy):
+//   - the sample rate is a define (the synths run at 48 kHz, the MPC at 44.1)
+//   - BLEND, DRIVE and CRUNCH reworked so the whole knob does something, DRIVE
+//     has four types, and both work in SUB mode; new BITE, GROWL, SUB LEVEL,
+//     SUB DIRT
+//   - the sub comes out on its own, so the synth's filter never thins it
 /*
  * Rollers - jungle / drum & bass bass oscillator
  * for the Korg NTS-1 mkII and microKORG 2 (logue SDK)
@@ -12,11 +17,12 @@
  *   SUB   : sine / triangle / folded sine  ──────────────────────(clean)──┐
  *   UPPER : 2-4 detuned minBLEP saws with drift (REESE)                   │
  *           or PWM saw stack + attack pitch dip (HOOVER)                  ├─> blend ─> soft limit
- *           -> pitch-tracked high-pass (keeps the fundamental for the sub)│
- *           -> DRIVE (tanh) -> CRUNCH (sample-rate + bit reduction) ──────┘
+ *           -> GROWL -> DRIVE -> CRUNCH -> pitch-tracked high-pass        │
+ *              (keeps the fundamental for the sub) -> BITE ───────────────┘
  *
  * The key rule: drive and crunch only ever touch the upper band. The sub
- * stays clean so the low end holds up on a big system.
+ * stays solid so the low end holds up on a big system (SUB DIRT adds
+ * harmonics to it, but keeps its fundamental).
  *
  * Shared by the NTS-1 mkII unit (one mono voice) and the microKORG 2 unit
  * (one Rollers instance per voice). Self-contained (no SDK headers; one
@@ -291,7 +297,55 @@ class Rollers {
   }
 
   // Writes frames samples to out[0], out[stride], ... scaled by gain.
-  void process(float *out, uint32_t frames, uint32_t stride = 1, float gain = 1.f) {
+  enum DriveType { kWarm = 0, kHard, kFold, kFuzz };
+  // All 0..1 (sub_level: 1 = as is, up to 2), already modulated.
+  // Called once per process() of `frames`: 6 ms of smoothing, so knobs don't zipper.
+  void setGrit(int type, float bite, float growl, float sub_level, float sub_dirt, uint32_t frames) {
+    const float k = first_block_ ? 1.f : 1.f - rmath::pow2(-1.442695f * (float)frames * rmath::kInvSR / 0.006f);
+    drive_type_ = type;
+    bite_t_ = near(bite_t_, rmath::clampf(bite, 0.f, 1.f), k);
+    growl_t_ = near(growl_t_, rmath::clampf(growl, 0.f, 1.f), k);
+    sublev_t_ = near(sublev_t_, rmath::clampf(sub_level, 0.f, 2.f), k);
+    subdirt_t_ = near(subdirt_t_, rmath::clampf(sub_dirt, 0.f, 1.f), k);
+  }
+  static float near(float x, float to, float k) {
+    x += (to - x) * k;
+    return rmath::absf(to - x) < 1e-4f ? to : x;
+  }
+
+  // One waveshaper; x already has the drive's gain on it. d: the knob.
+  static inline float shape(int type, float x, float d, float g) {
+    using namespace rmath;
+    switch (type) {
+      case kHard: return clampf(x, -1.f, 1.f);
+      case kFold: return sin2pi(0.25f * clampf(x, -7.f, 7.f));
+      case kFuzz: {  // a hard clip with an octave-up (rectified) copy
+        const float r = clampf((absf(x) / g - 0.3f) * (3.f + 5.f * d), -1.f, 1.f);
+        return (1.f - 0.55f * d) * clampf(x, -1.f, 1.f) + 0.7f * d * r;
+      }
+      default: return softclip(x + 0.5f * d) - softclip(0.5f * d);  // a little lopsided: even harmonics
+    }
+  }
+  static inline float driveGain(int type, float d) {
+    // FOLD needs less: 4 folds is plenty
+    return rmath::pow2(d * (type == kFold ? 4.2f : 6.2f));
+  }
+  // Level after the shaper, for a saw as loud as ours: DRIVE changes the tone, not the volume.
+  static float driveLevel(int type, float d) {
+    float e = 0.f, m = 0.f;
+    const float g = driveGain(type, d);
+    for (int i = 0; i < 32; ++i) {
+      const float y = shape(type, 0.8f * ((i + 0.5f) * (1.f / 16.f) - 1.f) * g, d, g);
+      e += y * y; m += y;
+    }
+    e = e * (1.f / 32.f) - m * m * (1.f / 1024.f);
+    return e;
+  }
+
+  // sub_out: the sub on its own (out then has the rest).
+  void process(float *out, float *sub_out, uint32_t frames) {
+    const uint32_t stride = 1;
+    const float gain = 1.f;
     using namespace rmath;
     if (frames == 0) return;
     const float inv_frames = 1.f / (float)frames;
@@ -399,7 +453,7 @@ class Rollers {
 
     // ---- Block-ramped controls ----
     float blend_t = clampf(p_[kBlend] + lfo_ * 0.5f + mod_blend_, 0.f, 1.f);
-    const float drive_t = clampf(p_[kDrive] + mod_drive_, 0.f, 1.f);
+    float drive_t = clampf(p_[kDrive] + mod_drive_, 0.f, 1.f);
     const float crunch_t = clampf(p_[kCrunch] + mod_crunch_, 0.f, 1.f);
     // REESE mode: Knob A is a tone control (one-pole low-pass, 150 Hz .. open)
     float tone_t = 1.f;
@@ -440,11 +494,34 @@ class Rollers {
     const float dc_k = 2.f * kMinBlepDelay;
 
     // Per-block drive and crunch settings (the wet amounts still ramp per sample)
-    const float drv_g = 1.f + drive_t * 9.f;
-    const float drv_norm = 1.f / softclip(drv_g);
-    const float drv_comp = 1.f / (1.f + 0.6f * drive_t);  // saturation raises RMS: pull it back
-    const float crn_rate = pow2(-crunch_t * 3.6f);        // 48 kHz .. ~4 kHz
-    const float crn_q = pow2(15.f - crunch_t * 11.f);     // 16 bits .. 5 bits
+    // SUB mode has only a sine to work on: BITE, GROWL and CRUNCH need some harmonics
+    if (!has_upper) drive_t = clampf(drive_t + 0.4f * (bite_t_ + growl_t_) + 0.25f * crunch_t, 0.f, 1.f);
+    if (drive_t != level_for_ || drive_type_ != level_type_) {
+      level_for_ = drive_t;
+      level_type_ = drive_type_;
+      level_ = 0.52f * (1.f + 0.6f * drive_t) * approxInvSqrt(driveLevel(drive_type_, drive_t));
+      gain_ = driveGain(drive_type_, drive_t);
+    }
+    if (gain_z_ < 0.f) { gain_z_ = gain_; level_z_ = level_; bite_ = bite_t_; growl_ = growl_t_; sublev_ = sublev_t_; subdirt_ = subdirt_t_; shaper_ = drive_type_; }
+    if (shaper_ != drive_type_) { shaper_was_ = shaper_; shaper_ = drive_type_; shaper_x_ = 1.f; }
+    float drv_g = gain_z_, drv_l = level_z_;
+    const float d_g = (gain_ - drv_g) * inv_frames, d_l = (level_ - drv_l) * inv_frames;
+    const float d_bite = (bite_t_ - bite_) * inv_frames, d_growl = (growl_t_ - growl_) * inv_frames;
+    const float d_sublev = (sublev_t_ - sublev_) * inv_frames, d_subdirt = (subdirt_t_ - subdirt_) * inv_frames;
+    // BLEND: even steps in loudness. The grit rises 26 dB up to the middle and
+    // stays; from there the sub fades. (ramped, like everything else)
+    const float grit_t = blend_t <= 0.f ? 0.f : clampf(blend_t * 50.f, 0.f, 1.f) * pow2(-4.3f * clampf(1.f - 2.f * blend_t, 0.f, 1.f));
+    const float subg_t = clampf((1.f - blend_t) * 2.f, 0.f, 1.f);
+    if (grit_ < 0.f) { grit_ = grit_t; subg_ = subg_t; }
+    const float d_grit = (grit_t - grit_) * inv_frames, d_subg = (subg_t - subg_) * inv_frames;
+    const float crn_rate = pow2(-1.f - crunch_t * 4.f);    // 22 kHz .. 1.4 kHz
+    const float crn_q = pow2(6.f - crunch_t * 5.f);        // 7 bits .. barely 2
+    const float pre_k = 1.f - pow2(-9.0647f * 700.f * kInvSR);
+    // BITE: a resonant band in the growl range
+    const float bw = 3.1415927f * 1150.f * kInvSR, bg = bw * (1.f + bw * bw * 0.33333334f), bk = 0.7f;
+    const float ba1 = 1.f / (1.f + bg * (bg + bk)), ba2 = bg * ba1;
+    // where the harmonics made from the bare sub start (SUB mode)
+    const float low_k = 1.f - pow2(-9.0647f * clampf(w0 / kInvSR * 1.5f, 30.f, 2000.f) * kInvSR);
     const float crn_inv_q = 1.f / crn_q;
 
     for (uint32_t i = 0; i < frames; ++i) {
@@ -464,7 +541,7 @@ class Rollers {
       const float w = clampf(w0 * pm, 0.f, 0.45f);
 
       // ---------------- SUB ----------------
-      float sub = 0.f;
+      float sub = 0.f, body = 0.f, raw = 0.f;
       if (has_sub) {
         sub = subWave(sub_ph, w);
         if (xfade > 0.f) {
@@ -476,7 +553,15 @@ class Rollers {
         }
         if (mode == kModeSub && blend > 0.f) {
           // SUB mode: Knob A adds a clean 2nd harmonic ("body")
-          sub = (sub + 0.5f * blend * sin2pi(2.f * sub_ph)) * (1.f / (1.f + 0.35f * blend));
+          body = 0.6f * blend * sin2pi(2.f * sub_ph);
+        }
+        raw = sub;
+        subdirt_ += d_subdirt;
+        if (subdirt_ > 0.f) {
+          // lopsided saturation: 2nd, 3rd... harmonics over a fundamental that stays put
+          const float g = 1.f + 7.f * subdirt_, b = 0.45f * subdirt_;
+          const float s = (softclip(sub * g + b) - softclip(b)) * (1.f / (1.f + 0.1f * subdirt_));
+          sub += clampf(subdirt_ * 5.f, 0.f, 1.f) * (s - sub);
         }
         sub_ph += w;
         if (sub_ph >= 1.f) sub_ph -= 1.f;
@@ -484,6 +569,11 @@ class Rollers {
 
       // ---------------- UPPER ----------------
       float up = 0.f;
+      bite_ += d_bite;
+      growl_ += d_growl;
+      drv_g += d_g;
+      drv_l += d_l;
+      if (!has_upper) up = raw * 0.6f;  // SUB mode: the grit is made from the sub itself
       if (has_upper) {
         float wu = w;
         if (hoover) {
@@ -526,30 +616,42 @@ class Rollers {
         up += blep_.take();
         up *= upper_norm;
 
-        if (split) {
-          // 2-pole SVF high-pass (Simper), Q = 0.707
-          const float v3 = up - ic2;
-          const float v1 = hp_a1 * ic1 + hp_a2 * v3;
-          const float v2 = ic2 + hp_a2 * ic1 + hp_a3 * v3;
-          ic1 = 2.f * v1 - ic1;
-          ic2 = 2.f * v2 - ic2;
-          up = up - hp_k * v1 - v2;
-        } else if (mode == kModeReese) {
+        if (mode == kModeReese) {
           // REESE only: keep the full low end; Knob A is a tone control
           lpz += tone * (up - lpz);
           up = lpz;
         }
+      } else {
+        blep_.take();  // (keep the ring moving: no stale steps when the saws return)
+      }
 
-        // DRIVE: tanh on the upper band only, gain compensated
-        if (drv > 0.f) {
-          const float sat = softclip(drv_g * up) * drv_norm;
-          const float wet = clampf(drv * 5.f, 0.f, 1.f);
-          up += wet * (sat - up);
-          up *= 1.f + wet * (drv_comp - 1.f);
+      {
+        // GROWL: every other cycle ducks, which adds a rough octave below
+        // (in tune, unlike an LFO)
+        growl_ph_ += 0.5f * w;
+        if (growl_ph_ >= 1.f) growl_ph_ -= 1.f;
+        if (growl_ > 0.f) {
+          const float c = 0.5f + 0.5f * softclip(3.f * sin2pi(growl_ph_));
+          up *= 1.f + growl_ * (0.35f - 1.25f * c);
         }
 
-        // CRUNCH: sample-and-hold rate reduction + bit reduction (S950-ish).
-        // The aliasing here is deliberate.
+        // DRIVE: on the upper band only, level compensated. The highs go in
+        // hotter, so more drive is rougher and not duller. Two shaper steps a
+        // sample keep the worst of the aliasing out.
+        pre_ += pre_k * (up - pre_);
+        const float hot = up + 1.6f * drv * (up - pre_);
+        if (drv > 0.f) {
+          const float a = 0.5f * (hot + hot_z_) * drv_g, b = hot * drv_g;
+          float sat = 0.5f * (shape(shaper_, a, drv, drv_g) + shape(shaper_, b, drv, drv_g));
+          if (shaper_x_ > 0.f) sat += shaper_x_ * (shape(shaper_was_, b, drv, drv_g) - sat);
+          sat *= drv_l;
+          up += clampf(drv * 12.f, 0.f, 1.f) * (sat - up);
+        }
+        shaper_x_ = shaper_x_ > 0.f ? shaper_x_ - 200.f * kInvSR : 0.f;  // a new type fades in over 5 ms
+        hot_z_ = hot;
+
+        // CRUNCH: sample-and-hold rate reduction + bit reduction (S950-ish
+        // and well beyond). The aliasing here is deliberate.
         if (crn > 0.001f) {
           hacc += crn_rate;
           if (hacc >= 1.f) {
@@ -566,32 +668,70 @@ class Rollers {
           hval = up;
         }
 
+        if (split) {
+          // the sub owns the fundamental: 4-pole, two SVFs high-pass (Simper), Q = 0.707
+          const float v3 = up - ic2;
+          const float v1 = hp_a1 * ic1 + hp_a2 * v3;
+          const float v2 = ic2 + hp_a2 * ic1 + hp_a3 * v3;
+          ic1 = 2.f * v1 - ic1;
+          ic2 = 2.f * v2 - ic2;
+          up = up - hp_k * v1 - v2;
+          const float w3 = up - ic4_;
+          const float w1 = hp_a1 * ic3_ + hp_a2 * w3;
+          const float w2 = ic4_ + hp_a2 * ic3_ + hp_a3 * w3;
+          ic3_ = 2.f * w1 - ic3_;
+          ic4_ = 2.f * w2 - ic4_;
+          up = up - hp_k * w1 - w2;
+        }
+
+        // BITE
+        {
+          const float v3 = up - bic2_;
+          const float v1 = ba1 * bic1_ + ba2 * v3;
+          const float v2 = bic2_ + bg * v1;
+          bic1_ = 2.f * v1 - bic1_;
+          bic2_ = 2.f * v2 - bic2_;
+          up += bite_ * (3.2f * bk * v1 - 0.25f * up);
+        }
+
         // DC blocker (~10 Hz): drive on an asymmetric (high-passed) saw
         // stack creates a DC offset, so take it out last.
         const float y = up - dcx + 0.9987f * dcy;
         dcx = up;
         dcy = y;
         up = y;
-      } else {
-        blep_.take();  // (keep the ring moving: no stale steps when the saws return)
       }
 
       // ---------------- MIX ----------------
       float y;
       if (mode == kModeSub) {
-        y = sub * 0.85f;
+        // only what the grit controls add: the sub's own fundamental is taken out twice
+        low1_ += low_k * (up - low1_);
+        low2_ += low_k * (up - low1_ - low2_);
+        const float dirt = clampf(4.f * (drv + crn + bite_ + growl_), 0.f, 1.f);
+        y = 0.6f * body + 1.2f * dirt * (up - low1_ - low2_);
+        sub *= 0.6f;
       } else if (mode == kModeReese) {
-        y = up * 0.9f;
+        y = up * 0.7f;
       } else {
-        const float sg = clampf(2.f * (1.f - blend), 0.f, 1.f);
-        const float ug = clampf(2.f * blend, 0.f, 1.f);
-        y = (0.8f * sub * sg + up * ug) * 0.6f;  // headroom: keep the sum out of the limiter
+        grit_ += d_grit;
+        subg_ += d_subg;
+        y = up * grit_ * 1.1f;
+        sub *= 0.55f * subg_;
       }
+      sublev_ += d_sublev;
       fade += d_fade;
-      out[i * stride] = ROLLERS_LIMIT(y) * fade * gain;
+      out[i * stride] = y * fade * gain;
+      sub_out[i] = sub * sublev_ * fade;
     }
 
     // ---- store state ----
+    // land exactly on the targets
+    bite_ = bite_t_; growl_ = growl_t_; sublev_ = sublev_t_; subdirt_ = subdirt_t_;
+    grit_ = grit_t; subg_ = subg_t; gain_z_ = gain_; level_z_ = level_;
+    pre_ = flushDenorm(pre_); bic1_ = flushDenorm(bic1_); bic2_ = flushDenorm(bic2_);
+    ic3_ = flushDenorm(ic3_); ic4_ = flushDenorm(ic4_);
+    low1_ = flushDenorm(low1_); low2_ = flushDenorm(low2_);
     sub_ph_ = sub_ph;
     old_ph_ = old_ph;
     xfade_ = xfade > 0.f ? xfade : 0.f;
@@ -611,7 +751,7 @@ class Rollers {
       mode_ = want_mode_;
       voices_ = want_voices_;
       hp_ic1_ = hp_ic2_ = dc_x1_ = dc_y1_ = 0.f;
-      lp_z_ = 0.f;
+      lp_z_ = ic3_ = ic4_ = bic1_ = bic2_ = low1_ = low2_ = 0.f;
       fade_in_ = true;
     }
     blend_z_ = blend_t;
@@ -678,6 +818,22 @@ class Rollers {
   float dc_x1_, dc_y1_, lp_z_;
   float hold_acc_, hold_val_;
   float blend_z_, drive_z_, crunch_z_, tone_z_;
+
+  // 1/sqrt without libm, a couple of percent is fine
+  static float approxInvSqrt(float x) {
+    if (x < 1e-6f) x = 1e-6f;
+    union { float f; int32_t i; } s;
+    s.f = x;
+    s.i = 0x5f3759df - (s.i >> 1);
+    return s.f * (1.5f - 0.5f * x * s.f * s.f);
+  }
+
+  int drive_type_ = 0, level_type_ = -1, shaper_ = 0, shaper_was_ = 0;
+  float shaper_x_ = 0.f;
+  float bite_t_ = 0.f, growl_t_ = 0.f, sublev_t_ = 1.f, subdirt_t_ = 0.f;
+  float bite_ = 0.f, growl_ = 0.f, sublev_ = 1.f, subdirt_ = 0.f, grit_ = -1.f, subg_ = 1.f;
+  float level_for_ = -1.f, level_ = 1.f, gain_ = 1.f, gain_z_ = -1.f, level_z_ = 1.f;
+  float growl_ph_ = 0.f, pre_ = 0.f, hot_z_ = 0.f, bic1_ = 0.f, bic2_ = 0.f, low1_ = 0.f, low2_ = 0.f, ic3_ = 0.f, ic4_ = 0.f;
 };
 
 }  // namespace

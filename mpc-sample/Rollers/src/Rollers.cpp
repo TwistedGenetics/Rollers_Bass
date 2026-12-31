@@ -11,13 +11,14 @@
 
 #include "../../shared/sxl_synth.h"
 #include "../../engine/rollers.h"
+#include "squash.h"
 
 using namespace mpc;
 
 enum Params {
   kBlend, kDetune, kCutoff,       // MAIN
   kMode, kDrive, kCrunch,         // DIRT
-  kReso, kEnvAmt, kEnvDecay,      // FILTER
+  kReso, kEnvAmt, kEnvVel,        // FILTER
   kDrop, kDropTime, kSubShape,    // DROP
   kVoices, kDrift, kFiltType,     // REESE
   kAttack, kDecay, kSustain,      // AMP
@@ -28,7 +29,12 @@ enum Params {
 };
 constexpr int kNumSound = kPlay + 1;  // what a preset sets
 
-struct Preset { const char *name; float v[kNumSound]; };
+// Added in v0.4.0, so they come after everything else.
+enum Extra { xType, xBite, xGrowl, xSquash, xSubLevel, xSubDirt, kNumExtra };  // DIRT 2, WEIGHT
+constexpr int kExtra = kNumParams + sxl::kNumModParams + sxl::kNumMotionParams;
+
+struct Preset { const char *name; float v[kNumSound]; float x[kNumExtra]; };
+enum { WARM, HARD, FOLDT, FUZZ };
 enum { SUB, REESE, SUBRS, HOOV };
 enum { SINE, TRI, FOLD };
 enum { LP24, LP12, BP, HP };
@@ -38,10 +44,10 @@ static const Preset kPresets[] = {
 #include "presets.inc"
 };
 constexpr int kNumPresets = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
-static_assert(kNumPresets == 24, "24 presets");
+static_assert(kNumPresets == 32, "32 presets");
 
 // The last eight presets move: what each one's LFOs do. The first 16 have none.
-enum { CUT = sxl::kDstCutoff, RES = sxl::kDstReso, VOL = sxl::kDstVolume, R1 = sxl::kDstL1Rate, BLD = sxl::kDstEngine, DET, DRV, CRN };
+enum { CUT = sxl::kDstCutoff, RES = sxl::kDstReso, VOL = sxl::kDstVolume, R1 = sxl::kDstL1Rate, BLD = sxl::kDstEngine, DET, DRV, CRN, BIT, GRW, SBL };
 static sxl::ModSpec modOf(int preset) {
   using namespace sxl;
   ModSpec m;
@@ -84,6 +90,19 @@ static sxl::ModSpec modOf(int preset) {
 }
 
 
+// The filter envelope's own parameters, after everything else.
+constexpr int kFilter = kExtra + kNumExtra;
+// The table's EDec column is the filter decay; that slot's knob is Env Vel.
+static std::vector<float> soundOf(int p) {
+  std::vector<float> v(kPresets[p].v, kPresets[p].v + kNumSound);
+  v[kEnvVel] = std::round(0.7f * v[kVelocity]);
+  return v;
+}
+static std::vector<float> filterOf(int p) {
+  const float decay = kPresets[p].v[kEnvVel];
+  return {0.f, decay, 0.f, decay, 0.f, 0.f};
+}
+
 class RollersSynth : public sxl::SxlSynth {
  public:
   static PluginInfo makeInfo() {
@@ -91,7 +110,7 @@ class RollersSynth : public sxl::SxlSynth {
     i.name = "Rollers";
     i.vendor = "Twisted Genetics";
     i.uniqueId = MPC_FOURCC('T', 'G', 'r', 'l');
-    i.version = 300;
+    i.version = 400;
     i.isInstrument = true;
     i.numInputs = 0;
     i.numOutputs = 2;
@@ -111,7 +130,7 @@ class RollersSynth : public sxl::SxlSynth {
     addParam(floatParam("crunch", "Crunch", 0, 100, d[kCrunch], "", 0));
     addParam(floatParam("reso", "Reso", 0, 100, d[kReso], "", 0));
     addParam(floatParam("envamt", "Env Amt", -100, 100, d[kEnvAmt], "", 0));
-    addParam(logParam("envdecay", "Env Decay", 10, 4000, d[kEnvDecay], "", 0));
+    addParam(floatParam("envvel", "Env Vel", 0, 100, soundOf(0)[kEnvVel], "", 0));
     addParam(floatParam("drop", "Drop", 0, 100, d[kDrop], "", 0));
     addParam(floatParam("droptime", "Drop Time", 0, 100, d[kDropTime], "", 0));
     addParam(choiceParam("subshape", "Sub", {"SINE", "TRI", "FOLD"}, (int)d[kSubShape]));
@@ -134,25 +153,39 @@ class RollersSynth : public sxl::SxlSynth {
     addParam(floatParam("fine", "Fine", -100, 100, 0, "", 0));
     addModParams();
     addMotionParams();
-    if (numParams() != kNumParams + sxl::kNumModParams + sxl::kNumMotionParams) mpc::log("Rollers: parameter count mismatch");
+    const float *x = kPresets[0].x;
+    addParam(choiceParam("drivetype", "Type", {"WARM", "HARD", "FOLD", "FUZZ"}, (int)x[xType]));
+    addParam(floatParam("bite", "Bite", 0, 100, x[xBite], "", 0));
+    addParam(floatParam("growl", "Growl", 0, 100, x[xGrowl], "", 0));
+    addParam(floatParam("squash", "Squash", 0, 100, x[xSquash], "", 0));
+    addParam(floatParam("sublevel", "Sub Level", 0, 100, x[xSubLevel], "", 0));
+    addParam(floatParam("subdirt", "Sub Dirt", 0, 100, x[xSubDirt], "", 0));
+    addFilterParams(filterOf(0));
+    if (numParams() != kFilter + kNumFilterParams) mpc::log("Rollers: parameter count mismatch");
     for (int k = 0; k < kNumPresets; ++k) {
-      std::vector<float> v(kPresets[k].v, kPresets[k].v + kNumSound);
+      std::vector<float> v = soundOf(k);
       v.insert(v.end(), {2.f, (float)k, 0.f, 0.f});
       const std::vector<float> m = modOf(k).values();
       v.insert(v.end(), m.begin(), m.end());
       const std::vector<float> r = motionDefaults();
       v.insert(v.end(), r.begin(), r.end());
+      v.insert(v.end(), kPresets[k].x, kPresets[k].x + kNumExtra);
+      const std::vector<float> f = filterOf(k);
+      v.insert(v.end(), f.begin(), f.end());
       addProgram(kPresets[k].name, v);
     }
     osc_.init();
   }
 
   bool formatValue(int i, float v, std::string &out) override {
+    if (i >= kFilter) return formatFilter(i - kFilter, v, out);
+    if (i == kExtra + xType) return false;
+    if (i >= kExtra) { out = sxl::pct(v); return true; }
     if (i >= moBase()) return formatMotion(i - moBase(), v, out);
     if (i >= kNumParams) return formatMod(i - kNumParams, v, out);
     switch (i) {
       case kCutoff: out = sxl::hzText(v); return true;
-      case kEnvDecay: case kAttack: case kDecay: case kRelease: case kGlide: out = sxl::msText(v); return true;
+      case kAttack: case kDecay: case kRelease: case kGlide: out = sxl::msText(v); return true;
       case kEnvAmt: out = sxl::signedText(v, "%"); return true;
       case kOctave: out = sxl::signedText(v); return true;
       case kFine: out = sxl::signedText(v, " ct"); return true;
@@ -165,16 +198,20 @@ class RollersSynth : public sxl::SxlSynth {
  protected:
   int presetParam() const override { return kPreset; }
   int modBase() const override { return kNumParams; }
-  std::vector<std::string> engineDests() const override { return {"BLEND", "DETUNE", "DRIVE", "CRUNCH"}; }
+  std::vector<std::string> engineDests() const override { return {"BLEND", "DETUNE", "DRIVE", "CRUNCH", "BITE", "GROWL", "SUB LEV"}; }
   void loadPreset(int p) override {
-    for (int i = 0; i < kNumSound; ++i) set(i, kPresets[p].v[i]);
+    const std::vector<float> v = soundOf(p), f = filterOf(p);
+    for (int i = 0; i < kNumSound; ++i) set(i, v[(size_t)i]);
+    for (int i = 0; i < kNumFilterParams; ++i) set(kFilter + i, f[(size_t)i]);
     set(kOctave, 0.f);
+    for (int i = 0; i < kNumExtra; ++i) set(kExtra + i, kPresets[p].x[i]);
     const std::vector<float> m = modOf(p).values();
     for (int i = 0; i < sxl::kNumModParams; ++i) set(kNumParams + i, m[(size_t)i]);
   }
   void readCommon(sxl::Common &c) override {
     c.cutoff = live(kCutoff); c.reso = live(kReso) * 0.01f;
-    c.envAmt = live(kEnvAmt) * 0.01f; c.envDecayMs = live(kEnvDecay); c.filterType = getInt(kFiltType);
+    c.envAmt = live(kEnvAmt) * 0.01f; c.envVel = live(kEnvVel) * 0.01f; c.filterType = getInt(kFiltType);
+    readFilter(c, kFilter);
     c.attackMs = live(kAttack); c.decayMs = live(kDecay); c.sustain = live(kSustain) * 0.01f; c.releaseMs = live(kRelease);
     c.velocity = live(kVelocity) * 0.01f; c.volume = sxl::volumeGain(live(kVolume));
     c.glideMs = live(kGlide); c.playMode = getInt(kPlay); c.bendRange = live(kBend);
@@ -192,18 +229,21 @@ class RollersSynth : public sxl::SxlSynth {
     osc_.setParam(Rollers::kCrunch, (int)std::lround(live(kCrunch)));
     osc_.setParam(Rollers::kMode, getInt(kMode));
   }
-  void engineReset() override { osc_.init(); readEngineParams(); }
+  void engineReset() override { osc_ = Rollers(); osc_.init(); readEngineParams(); squash_ = Squash(); squash_.amount = live(kExtra + xSquash) * 0.01f; }
+  void bus(float *out, const float *low, int n) override { squash_.process(out, low, n, live(kExtra + xSquash) * 0.01f); }
   void engineTrigger(int, bool) override { osc_.noteOn(); }
   void engineRender(int v, float note, float *out, float *clean, int n) override {
     const float *m = v_[v].engine;
     osc_.setMod(m[0], m[1], m[2], m[3]);
     osc_.setPitch(440.f * std::exp2((note - 69.f) * (1.f / 12.f)) * (1.f / sxl::kRate));
-    osc_.process(out, (uint32_t)n);
-    for (int i = 0; i < n; ++i) clean[i] = 0.f;
+    osc_.setGrit(getInt(kExtra + xType), live(kExtra + xBite) * 0.01f + m[4], live(kExtra + xGrowl) * 0.01f + m[5],
+                 live(kExtra + xSubLevel) * 0.02f + 2.f * m[6], live(kExtra + xSubDirt) * 0.01f, (uint32_t)n);
+    osc_.process(out, clean, (uint32_t)n);  // the sub goes round the filter
   }
 
  private:
   Rollers osc_;
+  Squash squash_;
 };
 
 MPC_PLUGIN_ENTRY(RollersSynth)

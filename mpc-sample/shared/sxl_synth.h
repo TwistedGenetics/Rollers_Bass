@@ -61,6 +61,8 @@ struct Common {
   float velocity = 0.5f, volume = 0.7f;
   float glideMs = 0.f, bendRange = 2.f, transpose = 0.f;
   int playMode = kMono;
+  float fAttackMs = 0.f, fSustain = 0.f, fReleaseMs = 400.f, envVel = 0.f, keyTrack = 0.f;
+  bool fEvery = false;     // the filter envelope restarts on overlapping notes too
 };
 
 struct Voice {
@@ -68,7 +70,8 @@ struct Voice {
   bool sustained = false;  // held by the pedal
   float cur = 60.f, target = 60.f, step = 0.f;  // glide, in semitones
   float vel = 1.f, velNow = 1.f;
-  float fenv = 0.f;
+  float fenv = 0.f;        // the filter envelope, 0..1
+  bool frise = false;      // still in its attack
   uint32_t age = 0;
   mpc::dsp::ADSR amp;
   mpc::dsp::SVF f1, f2;
@@ -92,6 +95,7 @@ class SxlSynth : public mpc::Plugin {
     if (staged_) { std::copy(loaded_, loaded_ + Motion::kLanes, mo_.lane); mo_.newest = -1; staged_ = false; }
     mo_.recording = false;
     if (getInt(moBase() + kRec) != kRecOff) set(moBase() + kRec, kRecOff);
+    if (getInt(moBase() + kMClear)) set(moBase() + kMClear, 0.f);  // a project never opens with either pressed
     rec_ = kRecOff;
     readMotion();
     stack_.clear();
@@ -156,7 +160,7 @@ class SxlSynth : public mpc::Plugin {
   // The recorded moves live in the project beside the parameters.
   void saveExtraState(std::vector<uint8_t> &out) override { mo_.save(out); }
   void loadExtraState(const uint8_t *data, size_t size) override {
-    staged_ = Motion::load(data, size, modBase() + kStep0, loaded_);  // reset() takes it, on the audio thread
+    staged_ = Motion::load(data, size, numParams(), loaded_);  // reset() takes it, on the audio thread
   }
 
   int activeVoices() const {
@@ -176,6 +180,10 @@ class SxlSynth : public mpc::Plugin {
   virtual void engineTrigger(int v, bool fresh) = 0;
   // Render n (<= kChunk) samples at a MIDI pitch. clean[] skips the filter.
   virtual void engineRender(int v, float note, float *out, float *clean, int n) = 0;
+
+  // What the whole sound goes through before Volume. Just a sum, unless the synth says otherwise.
+  // low: the parts that went round the filter. Puts the sum in out.
+  virtual void bus(float *out, const float *low, int n) { for (int i = 0; i < n; ++i) out[i] += low[i]; }
 
   // ---- modulation ----
   // Where its parameters start, and the engine's own destinations: names (8
@@ -232,6 +240,26 @@ class SxlSynth : public mpc::Plugin {
     addParam(choiceParam("mspeed", "Speed", {"x1/4", "x1/2", "x1", "x2", "x4"}, 2));
     addParam(floatParam("mdepth", "Depth", 0, 200, 100, "", 0));
     addParam(choiceParam("mclear", "Clear", {"-", "LAST", "ALL"}, 0));
+  }
+  // The rest of the filter envelope. A preset gives a decay and a velocity.
+  enum { kFAttack = 0, kFDecay, kFSustain, kFRelease, kKeyTrack, kFTrig, kNumFilterParams };
+  void addFilterParams(const std::vector<float> &d) {
+    using namespace mpc;
+    addParam(floatParam("fattack", "F Attack", 0, 2000, d[kFAttack], "", 0, 0.35f));
+    addParam(logParam("envdecay", "F Decay", 10, 4000, d[kFDecay], "", 0));
+    addParam(floatParam("fsustain", "F Sustain", 0, 100, d[kFSustain], "", 0));
+    addParam(logParam("frelease", "F Release", 10, 4000, d[kFRelease], "", 0));
+    addParam(floatParam("keytrack", "Key Track", 0, 100, d[kKeyTrack], "", 0));
+    addParam(choiceParam("ftrig", "F Trig", {"AS PLAY", "EVERY"}, (int)d[kFTrig]));
+  }
+  bool formatFilter(int k, float v, std::string &out) const;
+  void readFilter(Common &c, int base) const {
+    c.fAttackMs = live(base + kFAttack);
+    c.envDecayMs = live(base + kFDecay);
+    c.fSustain = live(base + kFSustain) * 0.01f;
+    c.fReleaseMs = live(base + kFRelease);
+    c.keyTrack = live(base + kKeyTrack) * 0.01f;
+    c.fEvery = getInt(base + kFTrig) == 1;
   }
   static std::vector<float> motionDefaults() { return {kRecOff, 3, kPlayLoop, 2, 100, 0}; }
   bool formatMotion(int k, float v, std::string &out) {
@@ -327,9 +355,9 @@ class SxlSynth : public mpc::Plugin {
   // What can be recorded: every smooth control of the synth, the LFOs and the matrix.
   bool recordable(int i) const {
     const int k = i - modBase();
-    return i < modBase() + kStep0 && k != kDLevel && param(i).kind == mpc::Param::Kind::Float;
+    return (k < kStep0 || k >= kNumModParams + kNumMotionParams) && k != kDLevel && param(i).kind == mpc::Param::Kind::Float;
   }
-  void snapshot() { for (int i = 0; i < std::min((int)Motion::kMaxKnobs, modBase() + kStep0); ++i) mo_.before[i] = getNormalised(i); }
+  void snapshot() { for (int i = 0; i < std::min((int)Motion::kMaxKnobs, numParams()); ++i) mo_.before[i] = getNormalised(i); }
   void readMotion() {
     const int b = moBase();
     if (!mo_.recording) {  // one pass, one clock
@@ -362,7 +390,7 @@ class SxlSynth : public mpc::Plugin {
       snapshot();
       return;
     }
-    for (int i = 0; i < std::min((int)Motion::kMaxKnobs, modBase() + kStep0); ++i) {
+    for (int i = 0; i < std::min((int)Motion::kMaxKnobs, numParams()); ++i) {
       const float now = getNormalised(i);
       if (std::fabs(now - mo_.before[i]) < 1e-5f || !recordable(i)) continue;
       if (!mo_.recording) startRec();
@@ -484,10 +512,13 @@ class SxlSynth : public mpc::Plugin {
       v.step = (v.target - v.cur) / frames;
     }
     v.age = ++clock_;
-    if (!trigger) return;
+    if (!trigger) {
+      if (c_.fEvery && vel > 0) startFilterEnv(v, false);
+      return;
+    }
     v.vel = vel * (1.f / 127.f);
     if (fresh) { v.velNow = v.vel; v.f1.reset(); v.f2.reset(); }
-    v.fenv = 1.f;
+    startFilterEnv(v, fresh);
     v.amp.noteOn();
     v.random = noise(++noteCount_, 99u);
     v.fresh = fresh;
@@ -498,6 +529,23 @@ class SxlSynth : public mpc::Plugin {
     if (!mo_.recording) mo_.noteBeats = 0.0;  // a pass isn't cut short by the next note
     if (rec_ == kRecArm && mo_.play >= kPlayNote && !mo_.recording) startRec();
     engineTrigger(i, fresh);
+  }
+
+  void startFilterEnv(Voice &v, bool fresh) {
+    if (c_.fAttackMs < 0.5f) { v.fenv = 1.f; v.frise = false; return; }
+    if (fresh) v.fenv = 0.f;  // else it climbs from where it is
+    v.frise = true;
+  }
+  void moveFilterEnv(Voice &v, int n, float decay, float releasing) {
+    if (v.key < 0 && !v.sustained) {
+      v.frise = false;
+      v.fenv *= releasing;
+    } else if (v.frise) {
+      v.fenv += (float)n / (c_.fAttackMs * 0.001f * kRate);
+      if (v.fenv >= 1.f) { v.fenv = 1.f; v.frise = false; }
+    } else {
+      v.fenv = c_.fSustain + (v.fenv - c_.fSustain) * decay;
+    }
   }
 
   void release(Voice &v) { v.key = -1; v.sustained = false; v.amp.noteOff(); }
@@ -560,6 +608,7 @@ class SxlSynth : public mpc::Plugin {
   static float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
 
   void renderChunk(float *out, int n) {
+    float low[kChunk] = {};
     for (int i = 0; i < n; ++i) out[i] = 0.f;
     const float k = 1.f - std::exp(-(float)n / (0.006f * kRate));  // 6 ms smoothing
     bendNow_ += (bend_ - bendNow_) * k;
@@ -567,6 +616,7 @@ class SxlSynth : public mpc::Plugin {
     const float vol0 = volNow_;
     volNow_ += (c_.volume - volNow_) * k;
     const float fk = std::exp(-(float)n / (c_.envDecayMs * 0.001f * kRate));
+    const float fr = std::exp(-(float)n / (c_.fReleaseMs * 0.001f * kRate));
 
     for (int i = 0; i < kMaxPoly; ++i) {
       Voice &v = v_[i];
@@ -588,15 +638,14 @@ class SxlSynth : public mpc::Plugin {
       v.velNow += (v.vel - v.velNow) * k;
       const float soft = 1.f - v.velNow;
       const float level = (1.f - c_.velocity * soft) * (1.f - 0.5f * c_.velocity * soft);
-      const float oct = c_.envAmt * 6.f * v.fenv * (1.f - 0.7f * c_.velocity * soft);
-      v.fenv *= fk;
+      const float oct = c_.envAmt * 6.f * v.fenv * (1.f - c_.envVel * soft) + c_.keyTrack * (v.cur - 48.f) * (1.f / 12.f);
+      moveFilterEnv(v, n, fk, fr);
       const float hz = clampf(std::exp2(cutNow_ + oct + mod.cutoff), 20.f, 20000.f);
       const float res = clampf(c_.reso + mod.reso, 0.f, 1.f) * 0.93f;
       const bool four = c_.filterType == kLP24;
       v.f1.set(hz, four ? res * 0.35f : res);
       if (four) v.f2.set(hz, res);
-      const float dv = (volNow_ - vol0) / (float)n;
-      float vol = vol0, vm = v.volMod;
+      float vm = v.volMod;
       for (int s = 0; s < n; ++s) {
         float lp, bp, hp;
         v.f1.processAll(buf[s], lp, bp, hp);
@@ -607,12 +656,16 @@ class SxlSynth : public mpc::Plugin {
           case kHP: y = hp; break;
           default: y = v.f2.process(lp, mpc::dsp::SVF::Mode::Lowpass); break;
         }
-        vol += dv;
         vm += dVolMod;
-        out[s] += (y + clean[s]) * v.amp.process() * level * vol * vm;
+        const float g = v.amp.process() * level * vm;
+        out[s] += y * g;
+        low[s] += clean[s] * g;
       }
       v.volMod = mod.volume;
     }
+    bus(out, low, n);
+    const float dv = (volNow_ - vol0) / (float)n;
+    for (int i = 0; i < n; ++i) out[i] *= vol0 + dv * (float)(i + 1);
     for (int i = 0; i < n; ++i) out[i] = std::fabs(out[i]) < 1e-15f ? 0.f : limit(out[i]);  // no denormals
   }
 
@@ -657,6 +710,13 @@ inline std::string signedText(float v, const char *unit = "") {
   const int n = (int)std::lround(v);
   std::snprintf(b, sizeof(b), n > 0 ? "+%d%s" : "%d%s", n, unit);
   return b;
+}
+inline bool SxlSynth::formatFilter(int k, float v, std::string &out) const {
+  switch (k) {
+    case kFAttack: case kFDecay: case kFRelease: out = msText(v); return true;
+    case kFSustain: case kKeyTrack: out = pct(v); return true;
+    default: return false;
+  }
 }
 inline float volumeGain(float pc) { const float x = pc * 0.01f; return x * x * 1.6f; }
 
