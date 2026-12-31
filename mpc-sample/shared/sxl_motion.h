@@ -1,6 +1,7 @@
 // sxl_motion.h - records knob moves and plays them back in time.
 //
-// Rec ARM waits: for the first knob move (LOOP), or the next note (NOTE, ONCE).
+// Rec LISTEN keeps going: each time a knob is moved, a new pass replaces that
+// knob's moves, until you like it. Rec ARM does one pass. It waits: for the first knob move (LOOP), or the next note (NOTE, ONCE).
 // Every knob moved during the pass gets a lane of its own; after Length it
 // stops and plays. Arm again to add knobs, or to replace one's moves.
 //
@@ -20,7 +21,7 @@
 namespace sxl {
 
 enum MotionParam { kRec = 0, kMLength, kMPlay, kMSpeed, kMDepth, kMClear, kNumMotionParams };
-enum { kRecOff = 0, kRecArm, kRecOn };
+enum { kRecOff = 0, kRecArm, kRecOn, kRecListen };
 enum { kPlayOff = 0, kPlayLoop, kPlayNote, kPlayOnce };
 constexpr double kMBeats[] = {1, 2, 4, 8, 16, 32};
 constexpr double kMSpeeds[] = {0.25, 0.5, 1, 2, 4};
@@ -87,6 +88,16 @@ struct Motion {
   }
   int point() const { return std::min(kPoints - 1, (int)(phase(recBeats) * kPoints)); }
 
+  Lane undo[kLanes];  // as it was before the last change
+  void keep() { std::copy(lane, lane + kLanes, undo); }
+  void swapUndo() { for (int i = 0; i < kLanes; ++i) std::swap(lane[i], undo[i]); newest = -1; }
+  bool takingAny() const { bool t = false; for (bool x : taking) t = t || x; return recording && t; }
+  int latest() const {
+    if (newest >= 0 && lane[newest].knob >= 0) return newest;
+    for (int i = kLanes - 1; i >= 0; --i) if (lane[i].knob >= 0) return i;
+    return -1;
+  }
+
   void moved(int knob, float was) {  // this knob moves for the first time in this pass
     int pick = -1;
     for (int i = 0; i < kLanes; ++i) {
@@ -96,6 +107,7 @@ struct Motion {
     }
     for (int i = 0; i < kLanes && pick < 0; ++i) if (lane[i].knob < 0) pick = i;
     if (pick < 0) return;  // full
+    if (!takingAny()) keep();
     Lane &l = lane[pick];
     std::fill(l.at, l.at + kPoints, was);
     l.beats = recBeats;
@@ -144,10 +156,11 @@ struct Motion {
   void clear() { for (Lane &l : lane) l.knob = -1; newest = -1; }
 
   // ---- in the project ----
-  static constexpr size_t kLaneBytes = 12 + 2 * kPoints;
-  void save(std::vector<uint8_t> &out) const {
+  static constexpr size_t kLaneBytes = 12 + 2 * kPoints, kBytes = 4 + kLanes * kLaneBytes;
+  static void save(const Lane *from, std::vector<uint8_t> &out) {
     out.insert(out.end(), {'M', 'O', 'V', '1'});
-    for (const Lane &l : lane) {
+    for (int i = 0; i < kLanes; ++i) {
+      const Lane &l = from[i];
       const int32_t k = l.knob;
       const float b = (float)l.beats;
       uint8_t raw[12];
@@ -160,7 +173,7 @@ struct Motion {
     }
   }
   static bool load(const uint8_t *d, size_t size, int numKnobs, Lane *to) {
-    if (size != 4 + kLanes * kLaneBytes || std::memcmp(d, "MOV1", 4) != 0) return false;
+    if (size != kBytes || std::memcmp(d, "MOV1", 4) != 0) return false;
     d += 4;
     for (int i = 0; i < kLanes; ++i) {
       int32_t k; float b, e;

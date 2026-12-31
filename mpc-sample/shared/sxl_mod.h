@@ -61,6 +61,7 @@ struct Lfo {
   float rate = 0.5f, phase = 0.f;
   // drawn LFO only
   const float *steps = nullptr;
+  const float *curve = nullptr;  // 256 points instead: a recorded shape
   int length = 16;
   float smooth = 0.f;
   // state
@@ -95,6 +96,11 @@ struct Lfo {
 
  private:
   float value(float x, uint32_t cycle, uint32_t sd) const {
+    if (curve) {
+      const float s = x * 256.f;
+      const int i = std::min(255, (int)s), j = i < 255 ? i + 1 : (oneShot(run) ? 255 : 0);
+      return curve[i] + (curve[j] - curve[i]) * (s - (float)i);
+    }
     if (steps) {
       const int len = std::max(2, std::min(kSteps, length));
       const float s = x * (float)len;
@@ -146,7 +152,7 @@ enum ModParam {
   kNumModParams = kStep0 + kSteps
 };
 
-enum Template { kCustom = 0, kFlat, kRampUp, kRampDown, kTriangle, kSineT, kStairs, kGate, kWub, kGrowl, kZigzag, kRandomT, kNumTemplates };
+enum Template { kCustom = 0, kFlat, kRampUp, kRampDown, kTriangle, kSineT, kStairs, kGate, kWub, kGrowl, kZigzag, kRandomT, kNumTemplates, kUser1 = kNumTemplates };
 
 inline void drawTemplate(int t, int len, uint32_t seed, float *out) {  // -100..100
   len = std::max(2, std::min(kSteps, len));

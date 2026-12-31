@@ -9,6 +9,7 @@ are one page, K1 K2 K3. The 32 drawn steps come after them: they are the picture
   plugin.json, <slug>-arm64.so, version.xml, LICENSE, INSTALL.txt
   SXL Skin/      the drawn screen: three big controls a page, dark text on a light background. SXL shrinks a
                  full-size MPC screen (1280 wide) to the MPC Sample's 320, so 124 px here is 31 px there.
+  data/          the user's saved shapes; README.txt is how the plugin finds it on the card
   Plugin Skins/  SXL's plain knob pages (CHOP + B1)
   sample-pages.json   the same pages for the Melodee firmware
 Needs Pillow. Copyright (c) 2026 TwistedGenetics. BSD-3-Clause."""
@@ -173,12 +174,15 @@ def main():
     folder = f"{man['manufacturer']} - VST - {man['name']}"
     built = proj / "build" / folder
     # a page marked + has parameters added later, from the end of the list; the drawn steps before them have no page
-    motion = [t[1:] for t in pages if t[0] == "+"]
-    pages = [t.lstrip("+") for t in pages]
+    # (in page order; or +TITLE:Name starts at the parameter of that name)
+    names = [p["name"] for p in params]
+    at = {t[1:].split(":")[0]: names.index(t.split(":")[1]) for t in pages if ":" in t}
+    motion = [t[1:].split(":")[0] for t in pages if t[0] == "+"]
+    pages = [t.lstrip("+").split(":")[0] for t in pages]
     first = (len(pages) - len(motion)) * 3
     order = iter(range(first))
-    late = iter(range(first + STEPS, len(params)))
-    shown = [[next(late if t in motion else order, None) for _ in range(3)] for t in pages]
+    late = iter([i for i in range(first + STEPS, len(params)) if not any(a <= i < a + 3 for a in at.values())])
+    shown = [[*range(at[t], at[t] + 3)] if t in at else [next(late if t in motion else order, None) for _ in range(3)] for t in pages]
     if [p["name"] for p in params[first:first + STEPS]] != [f"S{i + 1}" for i in range(STEPS)] or \
             sorted(i for s in shown for i in s if i is not None) != [*range(first), *range(first + STEPS, len(params))]:
         sys.exit(f"{len(pages)} pages for {len(params)} parameters")
@@ -242,6 +246,8 @@ def main():
         put("INSTALL.txt", (proj / "INSTALL.txt").read_text())
         put("plugin.json", json.dumps(out_man, indent=2) + "\n")
         put(so, lib)
+        put("data/README.txt", "Your saved shapes live here (User 1.shape to User 8.shape). Keep this folder when you update.\n"
+                               "Don't delete this file: the plugin uses it to find this folder on the card.\n")
         put("version.xml", (built / "version.xml").read_bytes())
         put("LICENSE", (repo / "LICENSE").read_bytes())
         put("SXL Skin/TUI.json", json.dumps(skin, separators=(",", ":")))

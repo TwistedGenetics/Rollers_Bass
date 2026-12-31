@@ -12,6 +12,7 @@
 #include "mpc_plugin.h"
 #include "sxl_mod.h"
 #include "sxl_motion.h"
+#include "sxl_shapes.h"
 #include "dsp/adsr.h"
 #include "dsp/svf.h"
 
@@ -88,15 +89,17 @@ class SxlSynth : public mpc::Plugin {
 
   explicit SxlSynth(const mpc::PluginInfo &i) : mpc::Plugin(i) {
     for (Voice &v : v_) { v.amp.setSampleRate(kRate); v.f1.setSampleRate(kRate); v.f2.setSampleRate(kRate); }
+    Shapes::get().open();
   }
+  ~SxlSynth() override { Shapes::get().close(); }
 
   void reset() override {
     for (Voice &v : v_) { v.key = -1; v.sustained = false; v.amp.reset(); v.f1.reset(); v.f2.reset(); v.fenv = 0.f; }
-    if (staged_) { std::copy(loaded_, loaded_ + Motion::kLanes, mo_.lane); mo_.newest = -1; staged_ = false; }
+    if (staged_) { std::copy(loaded_, loaded_ + Motion::kLanes, mo_.lane); mo_.newest = -1; staged_ = false; curveOn_ = stagedCurve_; std::copy(loadedCurve_, loadedCurve_ + Motion::kPoints, curve_); }
     mo_.recording = false;
-    if (getInt(moBase() + kRec) != kRecOff) set(moBase() + kRec, kRecOff);
-    if (getInt(moBase() + kMClear)) set(moBase() + kMClear, 0.f);  // a project never opens with either pressed
-    rec_ = kRecOff;
+    for (int i : {moBase() + kMClear, shapeBase() + kStore, shapeBase() + kUndo}) if (getInt(i)) set(i, 0.f);  // a project never opens with a button pressed
+    rec_ = kRecOff;  // (Rec itself stays as it was saved: motion() starts it afresh)
+    settling_ = false;
     readMotion();
     stack_.clear();
     pedal_ = false;
@@ -123,6 +126,7 @@ class SxlSynth : public mpc::Plugin {
       redraw_ = true;
     }
     drawing();
+    shapes();
     motion(ctx);
     readMod(ctx.transport);
     if (sinceDraw_ < 1000000) sinceDraw_ += ctx.numFrames;
@@ -152,14 +156,24 @@ class SxlSynth : public mpc::Plugin {
     }
     if (mo_.recording && mo_.take(ctx.numFrames * bpm_ / 60.0 / kRate, [this](int k) { return getNormalised(k); })) {
       if (getInt(moBase() + kMPlay) == kPlayOff) set(moBase() + kMPlay, kPlayLoop);
-      set(moBase() + kRec, rec_ = kRecOff);
+      if (rec_ == kRecListen) { settling_ = true; still_ = 0; }  // and keep listening
+      else set(moBase() + kRec, rec_ = kRecOff);
       redraw_ = true;
     }
   }
 
   // The recorded moves live in the project beside the parameters.
-  void saveExtraState(std::vector<uint8_t> &out) override { mo_.save(out); }
+  void saveExtraState(std::vector<uint8_t> &out) override {
+    Motion::save(mo_.lane, out);
+    if (!curveOn_) return;
+    for (float c : curve_) { const int x = (int)std::lround((c + 1.f) * 32767.f); out.push_back((uint8_t)x); out.push_back((uint8_t)(x >> 8)); }
+  }
   void loadExtraState(const uint8_t *data, size_t size) override {
+    stagedCurve_ = size == Motion::kBytes + 2 * Motion::kPoints;
+    if (stagedCurve_) {
+      size = Motion::kBytes;
+      for (int i = 0; i < Motion::kPoints; ++i) loadedCurve_[i] = (float)(data[size + 2 * i] | data[size + 2 * i + 1] << 8) * (1.f / 32767.f) - 1.f;
+    }
     staged_ = Motion::load(data, size, numParams(), loaded_);  // reset() takes it, on the audio thread
   }
 
@@ -210,7 +224,8 @@ class SxlSynth : public mpc::Plugin {
     addParam(floatParam("dlevel", "Level", -100, 100, 0, "", 0));
     addParam(choiceParam("pen", "Pen", {"UP", "DRAW"}, 0));
     addParam(choiceParam("template", "Template", {"CUSTOM", "FLAT", "RAMP UP", "RAMP DN", "TRIANGLE", "SINE", "STAIRS", "GATE",
-                                                  "WUB", "GROWL", "ZIGZAG", "RANDOM"}, kFlat));
+                                                  "WUB", "GROWL", "ZIGZAG", "RANDOM", "USER 1", "USER 2", "USER 3", "USER 4",
+                                                  "USER 5", "USER 6", "USER 7", "USER 8"}, kFlat));
     addParam(intParam("dlength", "Steps", 2, kSteps, 16));
     addParam(floatParam("dsmooth", "Smooth", 0, 100, 0, "", 0));
     addParam(floatParam("drate", "D Rate", 0, 1, d[kDRate], "", 3));
@@ -234,7 +249,7 @@ class SxlSynth : public mpc::Plugin {
   int moBase() const { return modBase() + kNumModParams; }
   void addMotionParams() {
     using namespace mpc;
-    addParam(choiceParam("rec", "Rec", {"OFF", "ARM", "REC"}, kRecOff));
+    addParam(choiceParam("rec", "Rec", {"OFF", "ARM", "REC", "LISTEN"}, kRecOff));
     addParam(choiceParam("mlength", "Length", {"1 BEAT", "2 BEATS", "1 BAR", "2 BARS", "4 BARS", "8 BARS"}, 3));
     addParam(choiceParam("mplay", "Playback", {"OFF", "LOOP", "NOTE", "ONCE"}, kPlayLoop));
     addParam(choiceParam("mspeed", "Speed", {"x1/4", "x1/2", "x1", "x2", "x4"}, 2));
@@ -261,9 +276,27 @@ class SxlSynth : public mpc::Plugin {
     c.keyTrack = live(base + kKeyTrack) * 0.01f;
     c.fEvery = getInt(base + kFTrig) == 1;
   }
+  // Saved shapes: a slot, what to do with it, and undo.
+  enum { kSlot = 0, kStore, kUndo, kNumShapeParams };
+  virtual int shapeBase() const = 0;
+  void addShapeParams() {
+    using namespace mpc;
+    addParam(intParam("slot", "Slot", 1, Shapes::kSlots, 1));
+    addParam(choiceParam("store", "Store", {"-", "SAVE", "LOAD"}, 0));
+    addParam(choiceParam("undo", "Undo", {"-", "UNDO"}, 0));
+  }
+  bool formatShape(int k, float v, std::string &out) const {
+    if (k != kSlot) return false;
+    const int s = std::min(Shapes::kSlots, std::max(1, (int)std::lround(v))), knob = Shapes::get().knob(s - 1);
+    out = std::to_string(s) + " ";
+    if (knob < 0 || knob >= numParams()) out += "EMPTY";
+    else for (char ch : param(knob).name.substr(0, 6)) out += (char)std::toupper((unsigned char)ch);
+    return true;
+  }
   static std::vector<float> motionDefaults() { return {kRecOff, 3, kPlayLoop, 2, 100, 0}; }
   bool formatMotion(int k, float v, std::string &out) {
     if (k == kMDepth) { out = std::to_string((int)std::lround(v)) + "%"; return true; }
+    if (k == kRec && v > 2.5f && mo_.takingAny()) { out = "REC"; return true; }
     if (k == kRec && v < 0.5f && mo_.any()) {  // how many knobs it holds
       const int n = mo_.count();
       out = std::to_string(n) + (n == 1 ? " KNOB" : " KNOBS");
@@ -312,12 +345,16 @@ class SxlSynth : public mpc::Plugin {
     const int base = modBase();
     const int t = getInt(base + kTemplate), len = getInt(base + kDLength);
     if (t != template_ || len != length_) {  // a new template, or the same one over more or fewer steps
-      if (t != template_) ++drawSeed_;
+      const bool fresh = t != template_;
+      if (t >= kUser1 && fresh && !takeCurve(t - kUser1)) return;  // the store is busy: next block
+      if (fresh) ++drawSeed_;
       template_ = t;
+      curveOn_ = t >= kUser1;
       length_ = len;
       if (t != kCustom) {
         float s[kSteps];
-        drawTemplate(t, len, drawSeed_, s);
+        if (curveOn_) for (int i = 0; i < kSteps; ++i) s[i] = 100.f * curve_[std::min(Motion::kPoints - 1, (int)(((float)(i % len) + 0.5f) * Motion::kPoints / (float)len))];
+        else drawTemplate(t, len, drawSeed_, s);
         for (int i = 0; i < kSteps; ++i) set(base + kStep0 + i, s[i]);
         set(base + kDLevel, s[step_ - 1]);
         level_ = get(base + kDLevel);
@@ -371,6 +408,7 @@ class SxlSynth : public mpc::Plugin {
     readMotion();
     if (clear) {
       if (mo_.recording) { mo_.recording = false; set(b + kRec, rec_ = kRecOff); }
+      if (mo_.any()) mo_.keep();
       if (clear == 2) mo_.clear(); else mo_.clearLast();
       set(b + kMClear, 0.f);
       redraw_ = true;
@@ -383,9 +421,26 @@ class SxlSynth : public mpc::Plugin {
       if (rec != kRecOff && rec_ == kRecOff) snapshot();
       if (rec == kRecOn && !mo_.recording) mo_.begin(kMBeats[getInt(b + kMLength)]);
       rec_ = rec;
+      settling_ = false;
       redraw_ = true;
     }
     if (rec_ == kRecOff) return;
+    if (rec_ == kRecListen && settling_) {
+      // The hand often runs on past the end of the pass. That isn't a new take:
+      // wait until every knob has been still for a quarter of a second.
+      still_ += ctx.numFrames;
+      for (int i = 0; i < std::min((int)Motion::kMaxKnobs, numParams()); ++i) {
+        const float now = getNormalised(i);
+        if (now == mo_.before[i]) continue;
+        mo_.before[i] = now;
+        if (!recordable(i)) continue;
+        still_ = 0;
+        for (Motion::Lane &l : mo_.lane) if (l.knob == i) l.end = now;  // nor does it shift the take
+      }
+      if (still_ < kRate * 0.25f) return;
+      settling_ = false;
+    }
+    if (rec_ == kRecListen && mo_.play >= kPlayNote && !mo_.recording) { snapshot(); return; }  // from the next note
     if (rec_ == kRecArm && mo_.play >= kPlayNote && !mo_.recording) {  // the note starts it
       snapshot();
       return;
@@ -400,7 +455,7 @@ class SxlSynth : public mpc::Plugin {
   }
   void startRec() {
     mo_.begin(kMBeats[getInt(moBase() + kMLength)]);
-    set(moBase() + kRec, rec_ = kRecOn);
+    if (rec_ != kRecListen) set(moBase() + kRec, rec_ = kRecOn);
     redraw_ = true;
   }
 
@@ -408,7 +463,68 @@ class SxlSynth : public mpc::Plugin {
     const int b = modBase();
     template_ = getInt(b + kTemplate); length_ = getInt(b + kDLength); step_ = getInt(b + kDStep); level_ = get(b + kDLevel);
   }
-  void hand() { set(modBase() + kTemplate, (float)kCustom); template_ = kCustom; }
+  void hand() { set(modBase() + kTemplate, (float)kCustom); template_ = kCustom; curveOn_ = false; }
+
+  // A saved shape for the drawn LFO: its first lane, stretched to full height,
+  // at the length it was recorded.
+  bool takeCurve(int slot) {
+    if (!Shapes::get().copy(slot, work_)) return false;
+    const Motion::Lane &l = work_[0];
+    float lo = 1.f, hi = 0.f;
+    for (float v : l.at) { lo = std::min(lo, v); hi = std::max(hi, v); }
+    const bool ok = l.knob >= 0 && hi - lo > 0.001f;
+    for (int i = 0; i < Motion::kPoints; ++i) curve_[i] = ok ? 2.f * (l.at[i] - lo) / (hi - lo) - 1.f : 0.f;
+    if (ok && inBeats(getInt(modBase() + kDRun)))
+      for (int d = 0; d < kNumDivs; ++d) if (std::fabs(kDivs[d].beats - l.beats) < 0.01) set(modBase() + kDRate, ((float)d + 0.5f) / (float)kNumDivs);
+    return true;
+  }
+
+  // The SHAPES page.
+  void shapes() {
+    const int b = shapeBase(), what = getInt(b + kStore);
+    if (getInt(b + kUndo)) {
+      set(b + kUndo, 0.f);
+      stopPass();
+      mo_.swapUndo();
+      knobsToMoves();
+    }
+    if (!what) return;
+    if (mo_.takingAny()) return;  // the take isn't finished: it stays on SAVE until it is
+    const int slot = getInt(b + kSlot) - 1;
+    if (what == 1) {
+      const int first = mo_.latest();
+      if (first >= 0) {
+        std::copy(mo_.lane, mo_.lane + Motion::kLanes, work_);
+        std::swap(work_[0], work_[first]);
+        if (!Shapes::get().store(slot, work_)) return;
+        if (template_ == kUser1 + slot) template_ = -1;  // the drawn LFO is using it: take the new one
+      }
+    } else {
+      if (!Shapes::get().copy(slot, work_)) return;
+      if (work_[0].knob >= 0) {
+        stopPass();
+        mo_.keep();
+        for (int i = 0; i < Motion::kLanes; ++i) {
+          mo_.lane[i] = work_[i];
+          if (work_[i].knob >= numParams() || (work_[i].knob >= 0 && !recordable(work_[i].knob))) mo_.lane[i].knob = -1;
+        }
+        mo_.newest = 0;
+        if (getInt(moBase() + kMPlay) == kPlayOff) set(moBase() + kMPlay, kPlayLoop);
+        knobsToMoves();
+      }
+    }
+    set(b + kStore, 0.f);
+    redraw_ = true;
+  }
+  void stopPass() {
+    if (mo_.recording) mo_.finish([this](int k) { return getNormalised(k); });
+    if (rec_ == kRecOn) set(moBase() + kRec, rec_ = kRecOff);
+  }
+  void knobsToMoves() {  // each knob back where its recording left it, so it plays exactly as it did
+    for (const Motion::Lane &l : mo_.lane) if (l.knob >= 0) set(l.knob, param(l.knob).toPlain(l.end));
+    snapshot();
+    redraw_ = true;
+  }
 
   void readMod(const mpc::Transport &t) {
     if (t.valid && t.tempoValid && t.bpm > 10.0 && t.bpm < 1000.0) bpm_ = t.bpm;
@@ -425,6 +541,7 @@ class SxlSynth : public mpc::Plugin {
     l1_.id = 1u; l2_.id = 2u;
     for (int i = 0; i < kSteps; ++i) steps_[i] = live(b + kStep0 + i) * 0.01f;
     draw_.steps = steps_;
+    draw_.curve = curveOn_ ? curve_ : nullptr;
     draw_.length = getInt(b + kDLength);
     draw_.smooth = live(b + kDSmooth) * 0.01f;
     fadeMs_ = live(b + kFadeIn);
@@ -526,8 +643,9 @@ class SxlSynth : public mpc::Plugin {
     for (Lfo *l : {&l1_, &l2_, &draw_}) if (perNote(l->run)) { l->restart(); restarted = true; }
     if (restarted && fresh && activeVoices() <= 1) snapLfos_ = true;  // nothing else sounds: start right on the shape
     fade_ = 0.f;
-    if (!mo_.recording) mo_.noteBeats = 0.0;  // a pass isn't cut short by the next note
-    if (rec_ == kRecArm && mo_.play >= kPlayNote && !mo_.recording) startRec();
+    const bool idle = !mo_.recording || (rec_ == kRecListen && !mo_.takingAny());
+    if (idle) mo_.noteBeats = 0.0;  // a pass isn't cut short by the next note
+    if ((rec_ == kRecArm || (rec_ == kRecListen && !settling_)) && mo_.play >= kPlayNote && idle) startRec();
     engineTrigger(i, fresh);
   }
 
@@ -685,7 +803,10 @@ class SxlSynth : public mpc::Plugin {
   int numDest_ = 0, template_ = 0, length_ = 16, step_ = 1, beats_ = -1, sinceDraw_ = 0;
   Motion mo_;
   Motion::Lane loaded_[Motion::kLanes];
-  bool staged_ = false;
+  Motion::Lane work_[Motion::kLanes];
+  float curve_[Motion::kPoints] = {}, loadedCurve_[Motion::kPoints] = {};
+  bool staged_ = false, stagedCurve_ = false, curveOn_ = false, settling_ = false;
+  int still_ = 0;
   int rec_ = kRecOff;
   uint32_t noteCount_ = 0, drawSeed_ = 1;
   double bpm_ = 120.0;

@@ -92,6 +92,7 @@ static sxl::ModSpec modOf(int preset) {
 
 // The filter envelope's own parameters, after everything else.
 constexpr int kFilter = kExtra + kNumExtra;
+constexpr int kShapes = kFilter + 6;  // and the saved shapes'
 // The table's EDec column is the filter decay; that slot's knob is Env Vel.
 static std::vector<float> soundOf(int p) {
   std::vector<float> v(kPresets[p].v, kPresets[p].v + kNumSound);
@@ -110,7 +111,7 @@ class RollersSynth : public sxl::SxlSynth {
     i.name = "Rollers";
     i.vendor = "Twisted Genetics";
     i.uniqueId = MPC_FOURCC('T', 'G', 'r', 'l');
-    i.version = 400;
+    i.version = 500;
     i.isInstrument = true;
     i.numInputs = 0;
     i.numOutputs = 2;
@@ -161,7 +162,8 @@ class RollersSynth : public sxl::SxlSynth {
     addParam(floatParam("sublevel", "Sub Level", 0, 100, x[xSubLevel], "", 0));
     addParam(floatParam("subdirt", "Sub Dirt", 0, 100, x[xSubDirt], "", 0));
     addFilterParams(filterOf(0));
-    if (numParams() != kFilter + kNumFilterParams) mpc::log("Rollers: parameter count mismatch");
+    addShapeParams();
+    if (numParams() != kShapes + kNumShapeParams) mpc::log("Rollers: parameter count mismatch");
     for (int k = 0; k < kNumPresets; ++k) {
       std::vector<float> v = soundOf(k);
       v.insert(v.end(), {2.f, (float)k, 0.f, 0.f});
@@ -172,12 +174,14 @@ class RollersSynth : public sxl::SxlSynth {
       v.insert(v.end(), kPresets[k].x, kPresets[k].x + kNumExtra);
       const std::vector<float> f = filterOf(k);
       v.insert(v.end(), f.begin(), f.end());
+      v.insert(v.end(), {1.f, 0.f, 0.f});  // SHAPES
       addProgram(kPresets[k].name, v);
     }
     osc_.init();
   }
 
   bool formatValue(int i, float v, std::string &out) override {
+    if (i >= kShapes) return formatShape(i - kShapes, v, out);
     if (i >= kFilter) return formatFilter(i - kFilter, v, out);
     if (i == kExtra + xType) return false;
     if (i >= kExtra) { out = sxl::pct(v); return true; }
@@ -198,6 +202,7 @@ class RollersSynth : public sxl::SxlSynth {
  protected:
   int presetParam() const override { return kPreset; }
   int modBase() const override { return kNumParams; }
+  int shapeBase() const override { return kShapes; }
   std::vector<std::string> engineDests() const override { return {"BLEND", "DETUNE", "DRIVE", "CRUNCH", "BITE", "GROWL", "SUB LEV"}; }
   void loadPreset(int p) override {
     const std::vector<float> v = soundOf(p), f = filterOf(p);

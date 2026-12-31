@@ -3,6 +3,7 @@
 // Works for Rollers and Hoover: parameters are found by name.
 
 #include <dlfcn.h>
+#include <unistd.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -407,7 +408,7 @@ int main(int argc, char **argv) {
       printf("   drawn steps play back within %.1f %%\n", w * 100); CHECK(w < .03, "drawn steps off by %.2f", w);
     }
     // Templates redraw at the new length, and none is out of range.
-    { Synth s; const int t = s.par("Template"); for (int k = 1; k < 12; ++k) { s.e->setParameter(s.e, t, k / 11.f); s.pick("Steps", k % 2 ? "8" : "32"); s.run(.03);
+    { Synth s; const int t = s.par("Template"); for (int k = 1; k < 12; ++k) { s.e->setParameter(s.e, t, k / 19.f); s.pick("Steps", k % 2 ? "8" : "32"); s.run(.03);
         float a = 1, b = 0; for (int i = 1; i <= (k % 2 ? 8 : 32); ++i) { const float v = s.e->getParameter(s.e, s.par(("S" + std::to_string(i)).c_str())); a = std::min(a, v); b = std::max(b, v); }
         CHECK(k == 1 ? a == b : b - a > .5f, "template %s is flat", s.text(t).c_str()); } }
     // Every source reaches the sound, and every destination.
@@ -501,6 +502,59 @@ int main(int argc, char **argv) {
       CHECK(s.text(s.par("Rec")) == "6 KNOBS", "six knobs: %s", s.text(s.par("Rec")).c_str());
       const auto a = std::chrono::steady_clock::now(); const Buf o = s.run(6, hold); const double pc = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() / 6 * 100;
       CHECK(finite(o) && peak(o) <= .971f, "six knobs: peak %.2f", peak(o)); printf("   CPU with six moves playing: %.2f %%\n", pc); }
+  }
+
+  // 10b) LISTEN, undo and the saved shapes.
+  {
+    const double beat = 60 / g_time.tempo, bar = beat * 4;
+    auto shape = [](const Buf &o, double t0, double len) { std::vector<float> v; for (int i = 0; i < 40; ++i) v.push_back(rmsDb(o, t0 + len * i / 40, t0 + len * (i + 1) / 40)); return v; };
+    auto off = [](const std::vector<float> &a, const std::vector<float> &b) { float w = 0; for (size_t i = 0; i < a.size(); ++i) w = std::max(w, fabsf(a[i] - b[i])); return w; };
+    std::vector<Ev> on = {{0, 0x90, 84, 100}};
+    auto A = [&](double t) { return (float)(.5 + .3 * sin(2 * M_PI * t / bar)); };
+    auto B = [&](double t) { return (float)(.5 + .3 * sin(4 * M_PI * t / bar)); };
+    auto dry = [](Synth &s) { s.plain(); s.set("Cutoff", 1); s.set("Attack", 0); s.set("Volume", .5f); s.pick("Length", "1 BAR"); s.run(.1); };
+    auto loop = [&](Synth &s) { g_beat = 0; return shape(s.run(bar * 2, on, 64), bar, bar * .95); };
+    auto rec = [](Synth &s) { return s.text(s.par("Rec")); };
+    std::vector<float> a, b;
+    g_play = true;
+    { Synth s; dry(s); s.pick("Rec", "LISTEN"); g_beat = 0;
+      // take one starts on the bar, and the hand runs on past the end of it
+      const Buf o = s.run(bar * 1.3, on, 64, [&](float t) { s.set("Volume", A(t + 128 / SR)); }); a = shape(o, bar * .02, bar * .9);
+      s.run(.5); CHECK(rec(s) == "LISTEN", "it should go on listening: %s", rec(s).c_str());
+      { g_beat = 0; const auto x = shape(s.run(bar * 2, on, 64), bar * 1.02, bar * .9); printf("\n10b) LISTEN: take one plays back within %.2f dB, though the hand ran on\n", off(a, x)); CHECK(off(a, x) < 1.f, "take one: %.2f dB", off(a, x)); }
+      a = loop(s);
+      // take two replaces it
+      g_beat = 0; const Buf q = s.run(bar, on, 64, [&](float t) { s.set("Volume", B(t + 128 / SR)); }); b = shape(q, bar * .02, bar * .9); s.run(.5);
+      { g_beat = 0; const auto x = shape(s.run(bar * 2, on, 64), bar * 1.02, bar * .9); printf("   take two replaces it, within %.2f dB\n", off(b, x)); CHECK(off(b, x) < 1.f, "take two: %.2f dB", off(b, x)); }
+      b = loop(s); CHECK(off(a, b) > 3, "the takes should differ");
+      s.pick("Undo", "UNDO"); s.run(.02); CHECK(off(loop(s), a) < .3f, "Undo should bring take one back (%.2f)", off(loop(s), a));
+      s.pick("Undo", "UNDO"); s.run(.02); CHECK(off(loop(s), b) < .3f, "and again, take two (%.2f)", off(loop(s), b));
+      // happy: save it, clear, load it
+      s.pick("Rec", "1 KNOB"); s.e->setParameter(s.e, s.par("Slot"), 1 / 7.f); s.pick("Store", "SAVE"); s.run(.05); CHECK(s.text(s.par("Store")) == "-", "SAVE didn't finish"); CHECK(s.text(s.par("Slot")) == "2 VOLUME", "Slot shows %s", s.text(s.par("Slot")).c_str());
+      s.pick("Clear", "ALL"); s.run(.02); s.set("Volume", .5f); { const auto x = loop(s); CHECK(off(x, std::vector<float>(40, x[0])) < .3f, "still moving"); }
+      s.pick("Store", "LOAD"); s.run(.05); CHECK(off(loop(s), b) < .3f, "LOAD: %.2f dB out", off(loop(s), b));
+      usleep(200000); }
+    { // on the card: a fresh copy of the plugin, as after a restart
+      const std::string from = argv[1], dir = from.substr(0, from.rfind('/') + 1), to = "/tmp/sxl_restart"; 
+      CHECK(system(("rm -rf " + to + " && mkdir " + to + " && cp '" + from + "' " + to + "/p.so && cp -r '" + dir + "data' " + to + "/data").c_str()) == 0, "copy");
+      void *l2 = dlopen((to + "/p.so").c_str(), RTLD_NOW | RTLD_LOCAL); Entry was = g_entry; if (l2) g_entry = (Entry)dlsym(l2, "VSTPluginMain"); CHECK(l2, "%s", dlerror());
+      { Synth s; dry(s); s.e->setParameter(s.e, s.par("Slot"), 1 / 7.f); CHECK(s.text(s.par("Slot")) == "2 VOLUME", "after a restart: %s", s.text(s.par("Slot")).c_str()); s.pick("Store", "LOAD"); s.run(.05); CHECK(off(loop(s), b) < .3f, "after a restart: %.2f dB out", off(loop(s), b)); }
+      g_entry = was; }
+    { // as a shape for the drawn LFO, sent anywhere; and a project keeps it when the slot changes
+      Synth s; dry(s); s.pick("Source 1", "DRAWN"); s.pick("Dest 1", "VOLUME"); s.set("Amount 1", .8f); s.pick("D Rate", "1/4"); s.pick("Template", "USER 2"); s.run(.1);
+      CHECK(s.text(s.par("D Rate")) == "1 BAR", "the length it was recorded: %s", s.text(s.par("D Rate")).c_str());
+      const auto x = loop(s); double sx = 0, sb = 0, xx = 0, bb = 0, xb = 0; for (int i = 0; i < 40; ++i) { sx += x[i] / 40; sb += b[i] / 40; } for (int i = 0; i < 40; ++i) { xx += pow(x[i] - sx, 2); bb += pow(b[i] - sb, 2); xb += (x[i] - sx) * (b[i] - sb); }
+      printf("   as USER 2 in DRAW SHAPE it follows the recording: %.3f\n", xb / sqrt(xx * bb)); CHECK(xb / sqrt(xx * bb) > .95, "USER 2 doesn't follow it");
+      void *c = nullptr; const VstIntPtr n = s.e->dispatcher(s.e, effGetChunk, 0, 0, &c, 0); std::vector<char> keep((char *)c, (char *)c + n);
+      { Synth q; dry(q); q.pick("Rec", "ARM"); q.run(.02); q.run(bar * 1.2, {}, 64, [&](float t) { q.set("Cutoff", A(t)); }); q.e->setParameter(q.e, q.par("Slot"), 1 / 7.f); q.pick("Store", "SAVE"); q.run(.05); CHECK(q.text(q.par("Slot")) == "2 CUTOFF", "overwrite: %s", q.text(q.par("Slot")).c_str()); }
+      Synth q; q.e->dispatcher(q.e, effSetChunk, 0, n, keep.data(), 0); q.run(.1); CHECK(off(loop(q), x) < .2f, "the project should keep its own copy");
+      s.pick("Step", "3"); s.run(.02); s.pick("Level", "+60%"); s.run(.02); CHECK(s.text(s.par("Template")) == "CUSTOM", "a drawn change makes it CUSTOM"); }
+    { // NOTE: passes start with notes, and notes without a move leave the shape alone
+      Synth s; dry(s); s.pick("Playback", "NOTE"); s.pick("Rec", "LISTEN"); s.run(.1);
+      s.run(bar * 1.5, {{.2, 0x90, 84, 100}}, 64, [&](float t) { if (t > .2 && t < .2 + bar) s.set("Volume", A(t - .2)); });
+      const auto x = shape(s.run(bar * 1.2, on, 64), .03, bar * .9), y = shape(s.run(bar * 1.2, {{0, 0x90, 84, 100}}, 64), .03, bar * .9);
+      CHECK(off(x, y) < .3f, "NOTE: a note without a move changed it"); CHECK(off(x, std::vector<float>(40, x[0])) > 3, "NOTE: nothing recorded"); CHECK(rec(s) == "LISTEN", "NOTE: %s", rec(s).c_str()); }
+    g_play = false;
   }
 
   // 11) The filter envelope, read through the matrix: FILT ENV on VOLUME is its shape.
