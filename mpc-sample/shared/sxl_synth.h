@@ -97,7 +97,8 @@ class SxlSynth : public mpc::Plugin {
     for (Voice &v : v_) { v.key = -1; v.sustained = false; v.amp.reset(); v.f1.reset(); v.f2.reset(); v.fenv = 0.f; }
     if (staged_) { std::copy(loaded_, loaded_ + Motion::kLanes, mo_.lane); mo_.newest = -1; staged_ = false; curveOn_ = stagedCurve_; std::copy(loadedCurve_, loadedCurve_ + Motion::kPoints, curve_); }
     mo_.recording = false;
-    for (int i : {moBase() + kMClear, shapeBase() + kStore, shapeBase() + kUndo}) if (getInt(i)) set(i, 0.f);  // a project never opens with a button pressed
+    for (Button b : {Button{moBase() + kMClear, 1}, {shapeBase() + kStore, 1}, {shapeBase() + kUndo, 0}}) if (getInt(b.param) != b.rest) set(b.param, (float)b.rest);
+    for (int &q : quiet_) q = 1 << 20;  // a project never opens with a button pressed
     rec_ = kRecOff;  // (Rec itself stays as it was saved: motion() starts it afresh)
     settling_ = false;
     readMotion();
@@ -126,7 +127,7 @@ class SxlSynth : public mpc::Plugin {
       redraw_ = true;
     }
     drawing();
-    shapes();
+    shapes(ctx.numFrames);
     motion(ctx);
     readMod(ctx.transport);
     if (sinceDraw_ < 1000000) sinceDraw_ += ctx.numFrames;
@@ -254,7 +255,7 @@ class SxlSynth : public mpc::Plugin {
     addParam(choiceParam("mplay", "Playback", {"OFF", "LOOP", "NOTE", "ONCE"}, kPlayLoop));
     addParam(choiceParam("mspeed", "Speed", {"x1/4", "x1/2", "x1", "x2", "x4"}, 2));
     addParam(floatParam("mdepth", "Depth", 0, 200, 100, "", 0));
-    addParam(choiceParam("mclear", "Clear", {"-", "LAST", "ALL"}, 0));
+    addParam(choiceParam("mclear", "Clear", {"LAST", "-", "ALL"}, 1));
   }
   // The rest of the filter envelope. A preset gives a decay and a velocity.
   enum { kFAttack = 0, kFDecay, kFSustain, kFRelease, kKeyTrack, kFTrig, kNumFilterParams };
@@ -277,12 +278,14 @@ class SxlSynth : public mpc::Plugin {
     c.fEvery = getInt(base + kFTrig) == 1;
   }
   // Saved shapes: a slot, what to do with it, and undo.
+  // Store and Clear act as soon as they leave the middle, one thing each way: a
+  // knob can't be turned past one action to reach another.
   enum { kSlot = 0, kStore, kUndo, kNumShapeParams };
   virtual int shapeBase() const = 0;
   void addShapeParams() {
     using namespace mpc;
     addParam(intParam("slot", "Slot", 1, Shapes::kSlots, 1));
-    addParam(choiceParam("store", "Store", {"-", "SAVE", "LOAD"}, 0));
+    addParam(choiceParam("store", "Store", {"LOAD", "-", "SAVE"}, 1));
     addParam(choiceParam("undo", "Undo", {"-", "UNDO"}, 0));
   }
   bool formatShape(int k, float v, std::string &out) const {
@@ -293,7 +296,7 @@ class SxlSynth : public mpc::Plugin {
     else for (char ch : param(knob).name.substr(0, 6)) out += (char)std::toupper((unsigned char)ch);
     return true;
   }
-  static std::vector<float> motionDefaults() { return {kRecOff, 3, kPlayLoop, 2, 100, 0}; }
+  static std::vector<float> motionDefaults() { return {kRecOff, 3, kPlayLoop, 2, 100, 1}; }
   bool formatMotion(int k, float v, std::string &out) {
     if (k == kMDepth) { out = std::to_string((int)std::lround(v)) + "%"; return true; }
     if (k == kRec && v > 2.5f && mo_.takingAny()) { out = "REC"; return true; }
@@ -404,13 +407,14 @@ class SxlSynth : public mpc::Plugin {
     mo_.depth = get(b + kMDepth) * 0.01f;
   }
   void motion(const mpc::ProcessContext &ctx) {
-    const int b = moBase(), rec = getInt(b + kRec), clear = getInt(b + kMClear);
+    const int b = moBase(), rec = getInt(b + kRec);
+    const int clear = pressed({b + kMClear, 1}) ? getInt(b + kMClear) + 1 : 0;  // 1 LAST, 3 ALL
     readMotion();
     if (clear) {
       if (mo_.recording) { mo_.recording = false; set(b + kRec, rec_ = kRecOff); }
       if (mo_.any()) mo_.keep();
-      if (clear == 2) mo_.clear(); else mo_.clearLast();
-      set(b + kMClear, 0.f);
+      if (clear == 3) mo_.clear(); else mo_.clearLast();
+      set(b + kMClear, 1.f);
       redraw_ = true;
       return;
     }
@@ -448,7 +452,7 @@ class SxlSynth : public mpc::Plugin {
     for (int i = 0; i < std::min((int)Motion::kMaxKnobs, numParams()); ++i) {
       const float now = getNormalised(i);
       if (std::fabs(now - mo_.before[i]) < 1e-5f || !recordable(i)) continue;
-      if (!mo_.recording) startRec();
+      if (!mo_.recording || (rec_ == kRecListen && mo_.play < kPlayNote && !mo_.takingAny())) startRec();
       mo_.moved(i, mo_.before[i]);
       mo_.before[i] = now;
     }
@@ -480,9 +484,24 @@ class SxlSynth : public mpc::Plugin {
   }
 
   // The SHAPES page.
-  void shapes() {
-    const int b = shapeBase(), what = getInt(b + kStore);
-    if (getInt(b + kUndo)) {
+  struct Button { int param, rest; int id = 0; };
+  // A knob used as a button: true once when it leaves rest, and then not until
+  // it has been left alone for 0.4 s, however far the hand turns on.
+  bool pressed(Button b) {
+    if (getInt(b.param) == b.rest) return false;
+    const bool first = quiet_[b.id] > (int)(0.4f * kRate);
+    quiet_[b.id] = 0;
+    if (first) return true;
+    set(b.param, (float)b.rest);
+    return false;
+  }
+
+  void shapes(int frames) {
+    for (int &q : quiet_) if (q < 1 << 20) q += frames;
+    const int b = shapeBase();
+    if (!what_ && pressed({b + kStore, 1, 1})) what_ = getInt(b + kStore) == 0 ? 2 : 1;
+    const int what = what_;
+    if (pressed({b + kUndo, 0, 2})) {
       set(b + kUndo, 0.f);
       stopPass();
       mo_.swapUndo();
@@ -513,7 +532,8 @@ class SxlSynth : public mpc::Plugin {
         knobsToMoves();
       }
     }
-    set(b + kStore, 0.f);
+    set(b + kStore, 1.f);
+    what_ = 0;
     redraw_ = true;
   }
   void stopPass() {
@@ -806,7 +826,7 @@ class SxlSynth : public mpc::Plugin {
   Motion::Lane work_[Motion::kLanes];
   float curve_[Motion::kPoints] = {}, loadedCurve_[Motion::kPoints] = {};
   bool staged_ = false, stagedCurve_ = false, curveOn_ = false, settling_ = false;
-  int still_ = 0;
+  int still_ = 0, quiet_[3] = {1 << 20, 1 << 20, 1 << 20}, what_ = 0;
   int rec_ = kRecOff;
   uint32_t noteCount_ = 0, drawSeed_ = 1;
   double bpm_ = 120.0;

@@ -60,12 +60,12 @@ F Attack, F Decay, F Sustain and F Release shape it; **Env Amt** is how far it m
 
 **Trying things until one works:** turn Rec to **LISTEN**. Move a knob: that pass is recorded and loops. Move it again and the new pass replaces the last one, for as long as you like. A pass that runs on past its end is fine, it stops listening until your hand does. **Undo** brings back the take before.
 
-**Saving it:** on SHAPES pick a Slot and turn Store to SAVE. The slot then shows the knob it holds. LOAD brings the moves back on the same knobs, just as they were. Or use it on anything: on DRAW SHAPE, Template USER 1 to 8 plays the slot's shape as the DRAWN source at full height, ready for the MATRIX. (With several knobs in a slot, it is the last one recorded.)
+**Saving it:** on SHAPES pick a Slot and turn Store right, to SAVE. The slot then shows the knob it holds. Turned left, to LOAD, it brings the moves back on the same knobs, just as they were. Or use it on anything: on DRAW SHAPE, Template USER 1 to 8 plays the slot's shape as the DRAWN source at full height, ready for the MATRIX. (With several knobs in a slot, it is the last one recorded.)
 
 Slots are files in the plugin's `data` folder on the card, so every project has them. Keep that folder when you update. A project keeps its own copy of what it uses.
 
 - **Playback**: LOOP follows the song (or the tempo when it is stopped). NOTE restarts with each note; ONCE plays once per note and holds. For those two, recording starts with the next note instead.
-- Arm again to add a knob, or to replace a knob's moves (LISTEN does the same without arming). **Clear** removes the last one or all.
+- Arm again to add a knob, or to replace a knob's moves (LISTEN does the same without arming). **Clear** removes the last one (turn left) or all (right).
 - Turning a recorded knob later shifts its whole move up or down. **Depth** makes the move smaller or bigger. The knob on the screen doesn't turn by itself.
 - Records anything with a smooth range, LFO rates and matrix amounts included. Not the choices (Character, Mode, Filter...).
 - Saved in the project. Changing preset keeps it.

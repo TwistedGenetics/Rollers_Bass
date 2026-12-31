@@ -478,7 +478,7 @@ int main(int argc, char **argv) {
       s.pick("Rec", "ARM"); s.run(.05); s.run(bar * 1.2, {}, block, [&](float t) { s.set("Cutoff", .5f + .4f * sinf(t * 3)); });
       CHECK(s.text(s.par("Rec")) == "2 KNOBS", "a second knob: %s", s.text(s.par("Rec")).c_str());
       s.pick("Clear", "LAST"); s.run(.02); CHECK(s.text(s.par("Rec")) == "1 KNOB" && s.text(s.par("Clear")) == "-", "Clear LAST: %s", s.text(s.par("Rec")).c_str());
-      s.pick("Clear", "ALL"); s.run(.02); CHECK(s.text(s.par("Rec")) == "OFF", "Clear ALL");
+      s.run(.5); s.pick("Clear", "ALL"); s.run(.02); CHECK(s.text(s.par("Rec")) == "OFF", "Clear ALL");
       g_beat = 0; { const auto a = shape(s.run(bar * 2, on, block), bar, bar * .9); CHECK(off(a, std::vector<float>(40, a[0])) < .3f, "still moves after Clear"); }
       g_play = false;
     }
@@ -528,7 +528,7 @@ int main(int argc, char **argv) {
       { g_beat = 0; const auto x = shape(s.run(bar * 2, on, 64), bar * 1.02, bar * .9); printf("   take two replaces it, within %.2f dB\n", off(b, x)); CHECK(off(b, x) < 1.f, "take two: %.2f dB", off(b, x)); }
       b = loop(s); CHECK(off(a, b) > 3, "the takes should differ");
       s.pick("Undo", "UNDO"); s.run(.02); CHECK(off(loop(s), a) < .3f, "Undo should bring take one back (%.2f)", off(loop(s), a));
-      s.pick("Undo", "UNDO"); s.run(.02); CHECK(off(loop(s), b) < .3f, "and again, take two (%.2f)", off(loop(s), b));
+      s.run(.5); s.pick("Undo", "UNDO"); s.run(.02); CHECK(off(loop(s), b) < .3f, "and again, take two (%.2f)", off(loop(s), b));
       // happy: save it, clear, load it
       s.pick("Rec", "1 KNOB"); s.e->setParameter(s.e, s.par("Slot"), 1 / 7.f); s.pick("Store", "SAVE"); s.run(.05); CHECK(s.text(s.par("Store")) == "-", "SAVE didn't finish"); CHECK(s.text(s.par("Slot")) == "2 VOLUME", "Slot shows %s", s.text(s.par("Slot")).c_str());
       s.pick("Clear", "ALL"); s.run(.02); s.set("Volume", .5f); { const auto x = loop(s); CHECK(off(x, std::vector<float>(40, x[0])) < .3f, "still moving"); }
@@ -549,6 +549,17 @@ int main(int argc, char **argv) {
       { Synth q; dry(q); q.pick("Rec", "ARM"); q.run(.02); q.run(bar * 1.2, {}, 64, [&](float t) { q.set("Cutoff", A(t)); }); q.e->setParameter(q.e, q.par("Slot"), 1 / 7.f); q.pick("Store", "SAVE"); q.run(.05); CHECK(q.text(q.par("Slot")) == "2 CUTOFF", "overwrite: %s", q.text(q.par("Slot")).c_str()); }
       Synth q; q.e->dispatcher(q.e, effSetChunk, 0, n, keep.data(), 0); q.run(.1); CHECK(off(loop(q), x) < .2f, "the project should keep its own copy");
       s.pick("Step", "3"); s.run(.02); s.pick("Level", "+60%"); s.run(.02); CHECK(s.text(s.par("Template")) == "CUSTOM", "a drawn change makes it CUSTOM"); }
+    { // turned by hand, a click at a time from where it stands, as on the MPC
+      auto turn = [](Synth &s, const char *n, int clicks) { const int p = s.par(n); for (int i = 0; i < abs(clicks); ++i) { s.e->setParameter(s.e, p, std::min(1.f, std::max(0.f, s.e->getParameter(s.e, p) + (clicks > 0 ? .03f : -.03f)))); s.run(.02); } s.run(.6); };
+      Synth s; dry(s); s.e->setParameter(s.e, s.par("Slot"), 2 / 7.f); turn(s, "Rec", 40); CHECK(rec(s) == "LISTEN", "Rec turned to %s", rec(s).c_str());
+      s.run(.7); g_beat = 1.3; s.run(bar * 1.3, on, 64, [&](float t) { if (t > .1 && t < .1 + bar) s.set("Volume", A(t)); }); s.run(.5); const auto x = loop(s);
+      CHECK(off(x, std::vector<float>(40, x[0])) > 3, "nothing recorded");
+      turn(s, "Rec", -40); CHECK(rec(s) == "1 KNOB", "Rec off: %s", rec(s).c_str());
+      turn(s, "Store", 25); CHECK(s.text(s.par("Slot")) == "3 VOLUME" && s.text(s.par("Store")) == "-", "Store turned right: %s", s.text(s.par("Slot")).c_str());
+      turn(s, "Clear", 25); CHECK(rec(s) == "OFF" && s.text(s.par("Clear")) == "-", "Clear turned right: %s", rec(s).c_str());
+      turn(s, "Store", -25); CHECK(rec(s) == "1 KNOB", "Store turned left should load: %s", rec(s).c_str()); CHECK(off(loop(s), x) < .3f, "LOAD by hand: %.2f dB", off(loop(s), x));
+      turn(s, "Clear", -25); CHECK(rec(s) == "OFF", "Clear turned left: %s", rec(s).c_str());
+      turn(s, "Undo", 60); CHECK(rec(s) == "1 KNOB", "Undo turned far: only once (%s)", rec(s).c_str()); }
     { // NOTE: passes start with notes, and notes without a move leave the shape alone
       Synth s; dry(s); s.pick("Playback", "NOTE"); s.pick("Rec", "LISTEN"); s.run(.1);
       s.run(bar * 1.5, {{.2, 0x90, 84, 100}}, 64, [&](float t) { if (t > .2 && t < .2 + bar) s.set("Volume", A(t - .2)); });

@@ -111,7 +111,7 @@ class RollersSynth : public sxl::SxlSynth {
     i.name = "Rollers";
     i.vendor = "Twisted Genetics";
     i.uniqueId = MPC_FOURCC('T', 'G', 'r', 'l');
-    i.version = 500;
+    i.version = 510;
     i.isInstrument = true;
     i.numInputs = 0;
     i.numOutputs = 2;
@@ -174,7 +174,7 @@ class RollersSynth : public sxl::SxlSynth {
       v.insert(v.end(), kPresets[k].x, kPresets[k].x + kNumExtra);
       const std::vector<float> f = filterOf(k);
       v.insert(v.end(), f.begin(), f.end());
-      v.insert(v.end(), {1.f, 0.f, 0.f});  // SHAPES
+      v.insert(v.end(), {1.f, 1.f, 0.f});  // SHAPES
       addProgram(kPresets[k].name, v);
     }
     osc_.init();
