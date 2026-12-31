@@ -14,6 +14,6 @@ Hold CHOP and press B1 to switch between the drawn screen and the plain list of 
 
 UPDATE: replace the folder.   REMOVE: delete the folder.
 
-Presets are on the last page (PRESET, K1).
+Presets are on page 9 (PRESET, K1). 17 to 24 have LFOs. LFO, DRAW and MATRIX pages follow.
 
 Save your project before trying it: a plugin that crashes can take SXL down with it.

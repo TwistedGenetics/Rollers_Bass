@@ -1,6 +1,7 @@
 // sxl_synth.h - what the Korg synths supplied around the oscillator, for the
 // MPC Sample ports: notes (mono / legato / poly), glide, velocity, pitch bend,
-// amp envelope, filter with its own decay envelope, presets, output limiter.
+// amp envelope, filter with its own decay envelope, LFOs and mod matrix
+// (sxl_mod.h), presets, output limiter.
 //
 // The same file is used by Rollers and Hoover. An engine plugs in by
 // deriving from SxlSynth and implementing the five virtuals at the bottom.
@@ -9,6 +10,7 @@
 #pragma once
 
 #include "mpc_plugin.h"
+#include "sxl_mod.h"
 #include "dsp/adsr.h"
 #include "dsp/svf.h"
 
@@ -69,6 +71,11 @@ struct Voice {
   uint32_t age = 0;
   mpc::dsp::ADSR amp;
   mpc::dsp::SVF f1, f2;
+  // modulation
+  bool fresh = false;      // its first chunk is still to come
+  float random = 0.f;      // new for every note
+  float volMod = 1.f;      // as it was at the end of the last chunk
+  float engine[kMaxEngineDest] = {};  // smoothed offsets for the engine's own destinations
 };
 
 class SxlSynth : public mpc::Plugin {
@@ -89,6 +96,10 @@ class SxlSynth : public mpc::Plugin {
     cutNow_ = std::log2(c_.cutoff);
     volNow_ = c_.volume;
     engineReset();
+    for (Lfo *l : {&l1_, &l2_, &draw_}) { l->pos = 0.0; l->seed = 1u; l->out = 0.f; }
+    snapLfos_ = true;
+    wheel_ = pressure_ = 0.f;
+    syncDrawing();  // the project's own steps, not the template's
   }
 
   void process(mpc::ProcessContext &ctx) override {
@@ -97,6 +108,15 @@ class SxlSynth : public mpc::Plugin {
     if (p != preset_) {
       preset_ = p;
       loadPreset(p);
+      syncDrawing();
+      redraw_ = true;
+    }
+    drawing();
+    readMod(ctx.transport);
+    if (sinceDraw_ < 1000000) sinceDraw_ += ctx.numFrames;
+    if (redraw_ && sinceDraw_ > 4410) {  // ten times a second is plenty
+      redraw_ = false;
+      sinceDraw_ = 0;
       requestDisplayUpdate();
     }
     const Common old = c_;
@@ -111,6 +131,8 @@ class SxlSynth : public mpc::Plugin {
       while (ev < ctx.numMidiEvents && ctx.midi[ev].sampleOffset <= pos) midi(ctx.midi[ev++]);
       int n = std::min(kChunk, ctx.numFrames - pos);
       if (ev < ctx.numMidiEvents) n = std::min(n, ctx.midi[ev].sampleOffset - pos);
+      const bool playing = ctx.transport.valid && ctx.transport.playing && ctx.transport.ppqValid;
+      moveLfos(n, playing ? std::max(0.0, ctx.transport.ppqPos + pos * bpm_ / 60.0 / kRate) : -1.0);
       renderChunk(ctx.outputs[0] + pos, n);
       std::memcpy(ctx.outputs[1] + pos, ctx.outputs[0] + pos, sizeof(float) * (size_t)n);  // mono
       pos += n;
@@ -135,9 +157,214 @@ class SxlSynth : public mpc::Plugin {
   // Render n (<= kChunk) samples at a MIDI pitch. clean[] skips the filter.
   virtual void engineRender(int v, float note, float *out, float *clean, int n) = 0;
 
+  // ---- modulation ----
+  // Where its parameters start, and the engine's own destinations: names (8
+  // letters at most) in the order engineRender finds them in v_[i].engine.
+  virtual int modBase() const = 0;
+  virtual std::vector<std::string> engineDests() const = 0;
+
+  // Call once, after the synth's own parameters. Units are in the value text.
+  void addModParams() {
+    using namespace mpc;
+    const std::vector<float> d = ModSpec().values();
+    const std::vector<std::string> shapes = {"SINE", "TRI", "SAW UP", "SAW DOWN", "SQUARE", "S+H", "RANDOM", "PLUCK"};
+    const std::vector<std::string> runs = {"FREE", "TRIG", "ONE SHOT", "SYNC", "SYNC TRG", "SYNC ONE"};
+    for (const char *n : {"L1", "L2"}) {
+      const std::string id = n[1] == '1' ? "l1" : "l2", nm = n;
+      addParam(choiceParam((id + "shape").c_str(), (nm + " Shape").c_str(), shapes, 0));
+      addParam(floatParam((id + "rate").c_str(), (nm + " Rate").c_str(), 0, 1, 0.5f, "", 3));
+      addParam(choiceParam((id + "run").c_str(), (nm + " Run").c_str(), runs, 0));
+    }
+    addParam(floatParam("l1phase", "L1 Phase", 0, 100, 0, "", 0));
+    addParam(floatParam("l2phase", "L2 Phase", 0, 100, 0, "", 0));
+    addParam(floatParam("fadein", "Fade In", 0, 4000, 0, "", 0, 0.4f));
+    addParam(intParam("dstep", "Step", 1, kSteps, 1));
+    addParam(floatParam("dlevel", "Level", -100, 100, 0, "", 0));
+    addParam(choiceParam("pen", "Pen", {"UP", "DRAW"}, 0));
+    addParam(choiceParam("template", "Template", {"CUSTOM", "FLAT", "RAMP UP", "RAMP DN", "TRIANGLE", "SINE", "STAIRS", "GATE",
+                                                  "WUB", "GROWL", "ZIGZAG", "RANDOM"}, kFlat));
+    addParam(intParam("dlength", "Steps", 2, kSteps, 16));
+    addParam(floatParam("dsmooth", "Smooth", 0, 100, 0, "", 0));
+    addParam(floatParam("drate", "D Rate", 0, 1, d[kDRate], "", 3));
+    addParam(choiceParam("drun", "D Run", runs, kSync));
+    addParam(floatParam("dphase", "D Phase", 0, 100, 0, "", 0));
+    std::vector<std::string> dst = {"OFF", "CUTOFF", "RESO", "PITCH", "VOLUME", "L1 RATE", "L2 RATE", "D RATE"};
+    for (const std::string &e : engineDests()) dst.push_back(e);
+    numDest_ = (int)dst.size();
+    for (int i = 1; i <= kSlots; ++i) {
+      const std::string k = std::to_string(i);
+      addParam(choiceParam(("m" + k + "src").c_str(), ("Source " + k).c_str(), {"OFF", "LFO 1", "LFO 2", "DRAWN", "FILT ENV", "AMP ENV", "VELOCITY",
+                                                             "KEY", "WHEEL", "PRESSURE", "RANDOM"}, 0));
+      addParam(choiceParam(("m" + k + "dst").c_str(), ("Dest " + k).c_str(), dst, 0));
+      addParam(floatParam(("m" + k + "amt").c_str(), ("Amount " + k).c_str(), -100, 100, 0, "", 0));
+    }
+    for (int i = 0; i < kSteps; ++i)
+      addParam(floatParam(("s" + std::to_string(i + 1)).c_str(), ("S" + std::to_string(i + 1)).c_str(), -100, 100, d[(size_t)(kStep0 + i)], "", 0));
+  }
+
+  // Value text for the parameters above; k is counted from modBase().
+  bool formatMod(int k, float v, std::string &out) {
+    char b[16];
+    const int n = (int)std::lround(v);
+    switch (k) {
+      case kL1Rate: case kL2Rate: case kDRate:
+        if (inBeats(getInt(modBase() + k + 1))) { out = kDivs[divOf(v)].name; return true; }
+        std::snprintf(b, sizeof(b), hzOf(v) < 1.f ? "%.2f Hz" : (hzOf(v) < 10.f ? "%.1f Hz" : "%.0f Hz"), (double)hzOf(v));
+        out = b;
+        return true;
+      case kL1Phase: case kL2Phase: case kDPhase: case kDSmooth: std::snprintf(b, sizeof(b), "%d%%", n); out = b; return true;
+      case kFadeIn:
+        if (n < 1000) std::snprintf(b, sizeof(b), "%d ms", n);
+        else std::snprintf(b, sizeof(b), "%.1f s", (double)v * 0.001);
+        out = b;
+        return true;
+      case kDStep: case kDLength: out = std::to_string(n); return true;
+      default: break;
+    }
+    if (k == kDLevel || k >= kStep0 || (k >= kSlot0 && (k - kSlot0) % 3 == 2)) {
+      std::snprintf(b, sizeof(b), n > 0 ? "+%d%%" : "%d%%", n);
+      out = b;
+      return true;
+    }
+    return false;
+  }
+
   Voice v_[kMaxPoly];
 
  private:
+  // The DRAW page. Level always sets the chosen step. With the pen down,
+  // turning Step draws that level into every step it passes.
+  void drawing() {
+    const int base = modBase();
+    const int t = getInt(base + kTemplate), len = getInt(base + kDLength);
+    if (t != template_ || len != length_) {  // a new template, or the same one over more or fewer steps
+      if (t != template_) ++drawSeed_;
+      template_ = t;
+      length_ = len;
+      if (t != kCustom) {
+        float s[kSteps];
+        drawTemplate(t, len, drawSeed_, s);
+        for (int i = 0; i < kSteps; ++i) set(base + kStep0 + i, s[i]);
+        set(base + kDLevel, s[step_ - 1]);
+        level_ = get(base + kDLevel);
+      }
+      redraw_ = true;
+    }
+    const int st = getInt(base + kDStep);
+    const float lv = get(base + kDLevel);
+    const bool levelMoved = lv != level_;
+    if (st != step_) {
+      if (getInt(base + kPen) == 1) {
+        const int dir = st > step_ ? 1 : -1;
+        for (int i = step_; i != st + dir; i += dir) set(base + kStep0 + i - 1, lv);
+        hand();
+      } else {
+        set(base + kDLevel, get(base + kStep0 + st - 1));  // show the step it is on
+      }
+      step_ = st;
+      level_ = get(base + kDLevel);
+      redraw_ = true;
+    } else if (levelMoved) {
+      set(base + kStep0 + st - 1, lv);
+      level_ = lv;
+      hand();
+      redraw_ = true;
+    }
+  }
+  void syncDrawing() {
+    const int b = modBase();
+    template_ = getInt(b + kTemplate); length_ = getInt(b + kDLength); step_ = getInt(b + kDStep); level_ = get(b + kDLevel);
+  }
+  void hand() { set(modBase() + kTemplate, (float)kCustom); template_ = kCustom; }
+
+  void readMod(const mpc::Transport &t) {
+    if (t.valid && t.tempoValid && t.bpm > 10.0 && t.bpm < 1000.0) bpm_ = t.bpm;
+    const int b = modBase();
+    auto read = [&](Lfo &l, int shape, int rate, int run, int phase) {
+      if (shape >= 0) l.shape = getInt(b + shape);
+      l.rate = get(b + rate);
+      l.run = getInt(b + run);
+      l.phase = get(b + phase) * 0.01f;
+    };
+    read(l1_, kL1Shape, kL1Rate, kL1Run, kL1Phase);
+    read(l2_, kL2Shape, kL2Rate, kL2Run, kL2Phase);
+    read(draw_, -1, kDRate, kDRun, kDPhase);
+    l1_.id = 1u; l2_.id = 2u;
+    for (int i = 0; i < kSteps; ++i) steps_[i] = get(b + kStep0 + i) * 0.01f;
+    draw_.steps = steps_;
+    draw_.length = getInt(b + kDLength);
+    draw_.smooth = get(b + kDSmooth) * 0.01f;
+    fadeMs_ = get(b + kFadeIn);
+    any_ = false;
+    for (int i = 0; i < kSlots; ++i) {
+      Slot &s = slot_[i];
+      s.src = getInt(b + kSlot0 + i * 3);
+      s.dst = getInt(b + kSlot0 + i * 3 + 1);
+      s.amt = get(b + kSlot0 + i * 3 + 2) * 0.01f;
+      if (s.src == kSrcOff || s.dst == kDstOff || s.dst >= numDest_) s.amt = 0.f;
+      any_ = any_ || s.amt != 0.f;
+    }
+    // the Rate text changes between beats and Hz with Run
+    const int beats = inBeats(l1_.run) | inBeats(l2_.run) << 1 | inBeats(draw_.run) << 2;
+    if (beats != beats_) { beats_ = beats; redraw_ = true; }
+  }
+
+  void moveLfos(int n, double songBeats) {
+    float r1 = 1.f, r2 = 1.f, rd = 1.f;
+    if (any_)
+      for (const Slot &s : slot_) {
+        if (s.dst < kDstL1Rate || s.dst > kDstDrawRate || s.amt == 0.f) continue;
+        const float f = std::exp2(3.f * s.amt * source(s.src, v_[0]));  // up to 3 octaves
+        (s.dst == kDstL1Rate ? r1 : (s.dst == kDstL2Rate ? r2 : rd)) *= f;
+      }
+    l1_.advance(n, kRate, bpm_, songBeats, r1, snapLfos_);
+    l2_.advance(n, kRate, bpm_, songBeats, r2, snapLfos_);
+    draw_.advance(n, kRate, bpm_, songBeats, rd, snapLfos_);
+    snapLfos_ = false;
+    fade_ = fadeMs_ < 1.f ? 1.f : std::min(1.f, fade_ + (float)n / (fadeMs_ * 0.001f * kRate));
+  }
+
+  float source(int s, const Voice &v) const {
+    switch (s) {
+      case kSrcLfo1: return l1_.out * fade_;
+      case kSrcLfo2: return l2_.out * fade_;
+      case kSrcDraw: return draw_.out * fade_;
+      case kSrcFiltEnv: return v.fenv;
+      case kSrcAmpEnv: return v.amp.level();
+      case kSrcVelocity: return v.velNow;
+      case kSrcKey: return clampf((v.cur - 48.f) * (1.f / 24.f), -1.5f, 2.f);  // 0 at C2
+      case kSrcWheel: return wheel_;
+      case kSrcPressure: return pressure_;
+      case kSrcRandom: return v.random;
+      default: return 0.f;
+    }
+  }
+
+  struct ModOut { float cutoff = 0.f, reso = 0.f, pitch = 0.f, volume = 1.f; };
+  ModOut modulate(Voice &v, int n, bool fresh) {
+    ModOut o;
+    float eng[kMaxEngineDest] = {};
+    if (any_)
+      for (const Slot &s : slot_) {
+        if (s.amt == 0.f) continue;
+        const float x = source(s.src, v), m = s.amt * x;
+        switch (s.dst) {
+          case kDstCutoff: o.cutoff += 5.f * m; break;                             // octaves
+          case kDstReso: o.reso += m; break;
+          case kDstPitch: o.pitch += 24.f * s.amt * std::fabs(s.amt) * x; break;   // fine near 0, 2 octaves at most
+          case kDstVolume: {  // turns down only: tremolo, gates
+            const float u = oneSided(s.src) ? x : 0.5f + 0.5f * x, a = std::fabs(s.amt);
+            o.volume *= clampf(1.f - a * (s.amt > 0.f ? 1.f - u : u), 0.f, 1.f);
+            break;
+          }
+          default: if (s.dst >= kDstEngine) eng[std::min(kMaxEngineDest - 1, s.dst - kDstEngine)] += m; break;
+        }
+      }
+    const float k = fresh ? 1.f : 1.f - std::exp(-(float)n / (0.002f * kRate));
+    for (int i = 0; i < kMaxEngineDest; ++i) v.engine[i] += (eng[i] - v.engine[i]) * k;
+    return o;
+  }
+
   void start(int i, int key, int vel, bool trigger) {
     Voice &v = v_[i];
     const bool fresh = !v.amp.isActive();
@@ -157,6 +384,12 @@ class SxlSynth : public mpc::Plugin {
     if (fresh) { v.velNow = v.vel; v.f1.reset(); v.f2.reset(); }
     v.fenv = 1.f;
     v.amp.noteOn();
+    v.random = noise(++noteCount_, 99u);
+    v.fresh = fresh;
+    bool restarted = false;
+    for (Lfo *l : {&l1_, &l2_, &draw_}) if (perNote(l->run)) { l->restart(); restarted = true; }
+    if (restarted && fresh && activeVoices() <= 1) snapLfos_ = true;  // nothing else sounds: start right on the shape
+    fade_ = 0.f;
     engineTrigger(i, fresh);
   }
 
@@ -207,6 +440,10 @@ class SxlSynth : public mpc::Plugin {
       releaseAll();
       if (e.controller() == 120) kill_ = true;  // all sound off: a 4 ms release
       for (Voice &v : v_) if (kill_) v.amp.setRelease(4.f);
+    } else if (e.isAftertouch() || e.status() == 0xA0) {  // whole channel, or one pad
+      pressure_ = (float)e.data[e.isAftertouch() ? 1 : 2] * (1.f / 127.f);
+    } else if (e.isController() && e.controller() == 1) {
+      wheel_ = (float)e.controllerValue() * (1.f / 127.f);
     } else if (e.isController() && e.controller() == 64) {
       pedal_ = e.controllerValue() >= 64;
       if (!pedal_) for (Voice &v : v_) if (v.sustained) release(v);
@@ -232,8 +469,13 @@ class SxlSynth : public mpc::Plugin {
         v.cur += v.step * n;
         if ((v.step > 0.f) == (v.cur >= v.target)) { v.cur = v.target; v.step = 0.f; }
       }
+      const bool fresh = v.fresh;
+      v.fresh = false;
+      const ModOut mod = modulate(v, n, fresh);
+      if (fresh) v.volMod = mod.volume;
+      const float dVolMod = (mod.volume - v.volMod) / (float)n;
       float buf[kChunk], clean[kChunk];
-      engineRender(i, v.cur + c_.transpose + bendNow_ * c_.bendRange, buf, clean, n);
+      engineRender(i, v.cur + c_.transpose + bendNow_ * c_.bendRange + mod.pitch, buf, clean, n);
 
       // velocity: level, and how far the filter opens
       v.velNow += (v.vel - v.velNow) * k;
@@ -241,13 +483,13 @@ class SxlSynth : public mpc::Plugin {
       const float level = (1.f - c_.velocity * soft) * (1.f - 0.5f * c_.velocity * soft);
       const float oct = c_.envAmt * 6.f * v.fenv * (1.f - 0.7f * c_.velocity * soft);
       v.fenv *= fk;
-      const float hz = clampf(std::exp2(cutNow_ + oct), 20.f, 20000.f);
-      const float res = c_.reso * 0.93f;
+      const float hz = clampf(std::exp2(cutNow_ + oct + mod.cutoff), 20.f, 20000.f);
+      const float res = clampf(c_.reso + mod.reso, 0.f, 1.f) * 0.93f;
       const bool four = c_.filterType == kLP24;
       v.f1.set(hz, four ? res * 0.35f : res);
       if (four) v.f2.set(hz, res);
       const float dv = (volNow_ - vol0) / (float)n;
-      float vol = vol0;
+      float vol = vol0, vm = v.volMod;
       for (int s = 0; s < n; ++s) {
         float lp, bp, hp;
         v.f1.processAll(buf[s], lp, bp, hp);
@@ -259,10 +501,12 @@ class SxlSynth : public mpc::Plugin {
           default: y = v.f2.process(lp, mpc::dsp::SVF::Mode::Lowpass); break;
         }
         vol += dv;
-        out[s] += (y + clean[s]) * v.amp.process() * level * vol;
+        vm += dVolMod;
+        out[s] += (y + clean[s]) * v.amp.process() * level * vol * vm;
       }
+      v.volMod = mod.volume;
     }
-    for (int i = 0; i < n; ++i) out[i] = limit(out[i]);
+    for (int i = 0; i < n; ++i) out[i] = std::fabs(out[i]) < 1e-15f ? 0.f : limit(out[i]);  // no denormals
   }
 
   Common c_;
@@ -271,6 +515,16 @@ class SxlSynth : public mpc::Plugin {
   float bend_ = 0.f, bendNow_ = 0.f, cutNow_ = 14.f, volNow_ = 0.5f;
   uint32_t clock_ = 0;
   int preset_ = 0;
+
+  struct Slot { int src = 0, dst = 0; float amt = 0.f; };
+  Slot slot_[kSlots];
+  Lfo l1_, l2_, draw_;
+  float steps_[kSteps] = {};
+  float wheel_ = 0.f, pressure_ = 0.f, fade_ = 1.f, fadeMs_ = 0.f, level_ = 0.f;
+  bool any_ = false, snapLfos_ = true, redraw_ = false;
+  int numDest_ = 0, template_ = 0, length_ = 16, step_ = 1, beats_ = -1, sinceDraw_ = 0;
+  uint32_t noteCount_ = 0, drawSeed_ = 1;
+  double bpm_ = 120.0;
 };
 
 // Shared parameter helpers

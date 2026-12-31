@@ -24,7 +24,7 @@ enum Params {
   kRelease, kVelocity, kVolume,   // AMP 2
   kGlide, kPlay, kBend,           // PLAY
   kPreset, kOctave, kFine,        // PRESET
-  kNumParams
+  kNumParams                      // then sxl_mod.h's: LFOs, drawn LFO, matrix, steps
 };
 constexpr int kNumSound = kPlay + 1;  // what a preset sets
 
@@ -38,7 +38,51 @@ static const Preset kPresets[] = {
 #include "presets.inc"
 };
 constexpr int kNumPresets = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
-static_assert(kNumPresets == 16, "16 presets");
+static_assert(kNumPresets == 24, "24 presets");
+
+// The last eight presets move: what each one's LFOs do. The first 16 have none.
+enum { CUT = sxl::kDstCutoff, RES = sxl::kDstReso, VOL = sxl::kDstVolume, R1 = sxl::kDstL1Rate, BLD = sxl::kDstEngine, DET, DRV, CRN };
+static sxl::ModSpec modOf(int preset) {
+  using namespace sxl;
+  ModSpec m;
+  switch (preset) {
+    case 16:  // Wobble 1/8
+      m.lfo1 = {kSine, rateFor("1/8"), kSyncTrig}; m.phase1 = 75;
+      m.slot[0] = {kSrcLfo1, CUT, 42}; m.slot[1] = {kSrcLfo1, DRV, 20};
+      break;
+    case 17:  // Slow Sweep
+      m.lfo1 = {kTri, rateFor("4 BARS"), kSync}; m.lfo2 = {kSine, rateAt(0.11f), kFree};
+      m.slot[0] = {kSrcLfo1, CUT, 38}; m.slot[1] = {kSrcLfo2, DET, 25};
+      break;
+    case 18:  // Drawn Growl
+      m.shape = kGrowl; m.drawRate = rateFor("1 BAR"); m.smooth = 45;
+      m.slot[0] = {kSrcDraw, CUT, 40}; m.slot[1] = {kSrcDraw, DRV, 30}; m.slot[2] = {kSrcVelocity, RES, 15};
+      break;
+    case 19:  // Stepper
+      m.shape = kRandomT; m.drawRate = rateFor("1 BAR");
+      m.slot[0] = {kSrcDraw, CUT, 45}; m.slot[1] = {kSrcKey, CUT, 15};
+      break;
+    case 20:  // Gated Rs
+      m.shape = kGate; m.length = 8; m.drawRate = rateFor("1/2"); m.smooth = 12; m.lfo1 = {kSine, rateFor("2 BARS"), kSync};
+      m.slot[0] = {kSrcDraw, VOL, 85}; m.slot[1] = {kSrcLfo1, CUT, 25};
+      break;
+    case 21:  // Talker
+      m.shape = kWub; m.drawRate = rateFor("1/2"); m.drawRun = kSyncTrig; m.smooth = 60;
+      m.slot[0] = {kSrcDraw, CUT, 30}; m.slot[1] = {kSrcDraw, CRN, 40};
+      break;
+    case 22:  // Speeding Up
+      m.lfo1 = {kSine, rateAt(3.f), kTrig}; m.phase1 = 75; m.lfo2 = {kSawUp, rateFor("1/2"), kSyncOne};
+      m.slot[0] = {kSrcLfo1, CUT, 38}; m.slot[1] = {kSrcLfo2, R1, 50};
+      break;
+    case 23:  // Random 16
+      m.lfo1 = {kSampleHold, rateFor("1/16"), kSync}; m.lfo2 = {kWander, rateAt(0.4f), kFree};
+      m.slot[0] = {kSrcLfo1, CUT, 35}; m.slot[1] = {kSrcLfo2, DET, 30};
+      break;
+    default: break;
+  }
+  return m;
+}
+
 
 class RollersSynth : public sxl::SxlSynth {
  public:
@@ -47,7 +91,7 @@ class RollersSynth : public sxl::SxlSynth {
     i.name = "Rollers";
     i.vendor = "Twisted Genetics";
     i.uniqueId = MPC_FOURCC('T', 'G', 'r', 'l');
-    i.version = 100;
+    i.version = 200;
     i.isInstrument = true;
     i.numInputs = 0;
     i.numOutputs = 2;
@@ -88,16 +132,20 @@ class RollersSynth : public sxl::SxlSynth {
     addParam(choiceParam("preset", "Preset", names, 0));
     addParam(intParam("octave", "Octave", -3, 3, 0));
     addParam(floatParam("fine", "Fine", -100, 100, 0, "", 0));
-    if (numParams() != kNumParams) mpc::log("Rollers: parameter count mismatch");
+    addModParams();
+    if (numParams() != kNumParams + sxl::kNumModParams) mpc::log("Rollers: parameter count mismatch");
     for (int k = 0; k < kNumPresets; ++k) {
       std::vector<float> v(kPresets[k].v, kPresets[k].v + kNumSound);
       v.insert(v.end(), {2.f, (float)k, 0.f, 0.f});
+      const std::vector<float> m = modOf(k).values();
+      v.insert(v.end(), m.begin(), m.end());
       addProgram(kPresets[k].name, v);
     }
     osc_.init();
   }
 
   bool formatValue(int i, float v, std::string &out) override {
+    if (i >= kNumParams) return formatMod(i - kNumParams, v, out);
     switch (i) {
       case kCutoff: out = sxl::hzText(v); return true;
       case kEnvDecay: case kAttack: case kDecay: case kRelease: case kGlide: out = sxl::msText(v); return true;
@@ -112,9 +160,13 @@ class RollersSynth : public sxl::SxlSynth {
 
  protected:
   int presetParam() const override { return kPreset; }
+  int modBase() const override { return kNumParams; }
+  std::vector<std::string> engineDests() const override { return {"BLEND", "DETUNE", "DRIVE", "CRUNCH"}; }
   void loadPreset(int p) override {
     for (int i = 0; i < kNumSound; ++i) set(i, kPresets[p].v[i]);
     set(kOctave, 0.f);
+    const std::vector<float> m = modOf(p).values();
+    for (int i = 0; i < sxl::kNumModParams; ++i) set(kNumParams + i, m[(size_t)i]);
   }
   void readCommon(sxl::Common &c) override {
     c.cutoff = get(kCutoff); c.reso = get(kReso) * 0.01f;
@@ -138,7 +190,9 @@ class RollersSynth : public sxl::SxlSynth {
   }
   void engineReset() override { osc_.init(); readEngineParams(); }
   void engineTrigger(int, bool) override { osc_.noteOn(); }
-  void engineRender(int, float note, float *out, float *clean, int n) override {
+  void engineRender(int v, float note, float *out, float *clean, int n) override {
+    const float *m = v_[v].engine;
+    osc_.setMod(m[0], m[1], m[2], m[3]);
     osc_.setPitch(440.f * std::exp2((note - 69.f) * (1.f / 12.f)) * (1.f / sxl::kRate));
     osc_.process(out, (uint32_t)n);
     for (int i = 0; i < n; ++i) clean[i] = 0.f;

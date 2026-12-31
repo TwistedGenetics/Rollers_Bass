@@ -75,6 +75,7 @@ jobs:
             echo '```'
             sed -n '/^## Pages/,/^- \*\*Velocity/p' "mpc-sample/$NAME/README.md" | sed '$d'
             echo
+            sed -n '/^## LFOs/,/^## Test/p' "mpc-sample/$NAME/README.md" | sed '$d'
             sed -n '/^## Test checklist/,/^## CPU/p' "mpc-sample/$NAME/README.md" | sed '$d'
           } > notes.md
           gh release create "$TAG" "${{ steps.pkg.outputs.zip }}" --prerelease --latest=false \

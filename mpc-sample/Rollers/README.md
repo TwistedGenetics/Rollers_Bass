@@ -28,6 +28,38 @@ Install steps: [INSTALL.txt](INSTALL.txt) (also in the zip). The package has the
 
 **Engine**: the fuller NTS-1 mkII version, with the clean band-limited saws from the `bandlimited-osc` branch (`engine/rollers.h`). The only change to it is the sample rate. The NTS-1 and microKORG 2 units don't use this copy and are unchanged. Envelopes, filter, glide and presets are in `shared/sxl_synth.h`, the same file for Rollers and Hoover.
 
+## LFOs and mod matrix
+
+| Page | K1 | K2 | K3 |
+|---|---|---|---|
+| 10 LFO 1, 11 LFO 2 | Shape | Rate | Run |
+| 12 LFO EXTRA | L1 Phase | L2 Phase | Fade In |
+| 13 DRAW | Step | Level | Pen |
+| 14 DRAW SHAPE | Template | Steps | Smooth |
+| 15 DRAW SPEED | D Rate | D Run | D Phase |
+| 16-21 MATRIX 1-6 | Source | Dest | Amount |
+
+Nothing moves until a MATRIX page has a source, a destination and an amount. Presets 17-24 are set up already.
+
+**Run**, for each LFO:
+
+| | Speed | Starts |
+|---|---|---|
+| FREE | Hz | never restarts |
+| TRIG | Hz | with each note |
+| ONE SHOT | Hz | once per note, then holds |
+| SYNC | beats | locked to the song position; keeps moving at the tempo when stopped |
+| SYNC TRG | beats | with each note |
+| SYNC ONE | beats | once per note, then holds |
+
+- **Rate**: 0.02 to 40 Hz, or 8 bars to 1/64 with dotted and triplet times.
+- **Shapes**: SINE, TRI, SAW UP, SAW DOWN, SQUARE, S+H, RANDOM (smooth), PLUCK.
+- **Drawing**: Step picks one of up to 32 steps, Level sets it. With **Pen** on DRAW, turning Step paints the current Level into every step it passes. Or start from a Template and change it. Smooth slides between steps.
+- **Sources**: LFO 1, LFO 2, DRAWN, FILT ENV, AMP ENV, VELOCITY, KEY, WHEEL, PRESSURE, RANDOM (new for each note).
+- **Destinations**: CUTOFF, RESO, PITCH, VOLUME, the three LFO speeds (not in SYNC, which keeps to the beat), BLEND, DETUNE, DRIVE, CRUNCH.
+- In LEGATO, overlapping notes don't restart anything.
+- Projects saved with v0.1.0 sound the same.
+
 ## Test checklist (on the MPC Sample)
 
 Save your project first.
@@ -35,9 +67,12 @@ Save your project first.
 - [ ] **Loads** in SXL's instrument selector.
 - [ ] **Screen**: three big controls a page. Do K1, K2 and K3 move the three shown? Then CHOP + B1 for the plain pages: same three per page?
 - [ ] **Tuning** against a sample you know is in tune.
-- [ ] **Presets**: step through all 16 (last page, K1). Similar loudness, no clicks between them.
+- [ ] **Presets**: step through all 24 (page 9, K1). Similar loudness, no clicks between them.
 - [ ] **Sub stays clean**: mode SUB+RS, Drive and Crunch at 100: the top gets filthy, the sub doesn't.
 - [ ] **No stuck notes**: play fast overlapping pads, then let go of everything.
+- [ ] **LFO**: preset Wobble 1/8, then Slow Sweep with the song playing: in time?
+- [ ] **Drawing**: preset Drawn Growl, page 13: is the drawing shown? Pen DRAW, turn Step: does it paint?
+- [ ] **21 pages**: can you reach MATRIX 6?
 - [ ] **CPU**: a full pattern with the busiest preset: no crackles.
 - [ ] **Save and reload** the project: an edited sound comes back as you left it.
 

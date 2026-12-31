@@ -20,6 +20,8 @@ static const float SR = 44100.f;
 static int g_fail = 0, g_pass = 0;
 #define CHECK(ok, ...) do { if (ok) ++g_pass; else { ++g_fail; if (g_fail < 40) { printf("FAIL  "); printf(__VA_ARGS__); printf("\n"); } } } while (0)
 static VstTimeInfo g_time;
+static bool g_play = false;   // the song is running
+static double g_beat = 0;     // where it is
 static VstIntPtr host(AEffect *, VstInt32 op, VstInt32, VstIntPtr, void *, float) {
   if (op == audioMasterVersion) return 2400;
   if (op == audioMasterGetTime) return (VstIntPtr)&g_time;
@@ -71,6 +73,9 @@ struct Synth {
     for (int p = 0; p < N; p += block) {
       const int n = std::min(block, N - p);
       if (knob) knob(p / SR);
+      g_time.flags = kVstTempoValid | (g_play ? kVstPpqPosValid | kVstTransportPlaying : 0);
+      g_time.ppqPos = g_beat;
+      if (g_play) g_beat += n * g_time.tempo / 60.0 / SR;
       for (; k < ev.size() && ev[k].t * SR < p + n; ++k) send(ev[k].a, ev[k].b, ev[k].c, std::max(0, (int)(ev[k].t * SR) - p));
       std::fill(l.begin(), l.end(), 0.f); std::fill(r.begin(), r.end(), 0.f);
       float *b[2] = {l.data(), r.data()};
@@ -264,18 +269,20 @@ int main(int argc, char **argv) {
   // 4) Presets.
   std::vector<std::string> names; std::vector<float> lev;
   { Synth s; for (int i = 0; i < s.e->numPrograms; ++i) { char b[64] = {}; s.e->dispatcher(s.e, effGetProgramNameIndexed, i, -1, b, 0); names.push_back(b); } }
-  CHECK(names.size() == 16, "%d presets", (int)names.size());
+  CHECK(names.size() == 24, "%d presets", (int)names.size());
   std::vector<Ev> riff;
   { const int n[] = {33, 33, 36, 33, 40, 38, 33, 31}; const float len[] = {.3f, .12f, .25f, .3f, .15f, .3f, .3f, .5f};
     double t = 0; for (int r = 0; r < 2; ++r) for (int i = 0; i < 8; ++i) { riff.push_back({t, 0x90, n[i], 80 + (i % 3) * 20}); riff.push_back({t + len[i] * .9, 0x80, n[i], 0}); t += .345; } }
   printf("\n4) Presets, a 174 BPM bassline (dB)\n   %-12s %7s %7s\n", "", "loud", "peak");
   for (size_t p = 0; p < names.size(); ++p) {
     Synth s; const int kp = s.par("Preset");
-    s.e->setParameter(s.e, kp, p / 15.f); s.run(.05);
+    s.e->setParameter(s.e, kp, (float)p / (names.size() - 1)); s.run(.05);
     CHECK(s.text(kp) == names[p], "Preset knob shows %s, program is %s", s.text(kp).c_str(), names[p].c_str());
     Synth q; q.e->dispatcher(q.e, effSetProgram, 0, (VstIntPtr)p, nullptr, 0); q.run(.05);
     for (int i = 0; i < s.e->numParams; ++i) CHECK(s.text(i) == q.text(i), "%s: %s differs between the knob and the preset menu", names[p].c_str(), s.name(i).c_str());
+    g_play = true; g_beat = 0;
     const Buf o = s.run(7, riff);
+    g_play = false;
     float l = -99;  // the loudest 100 ms: fair to plucks and long notes alike
     for (float t = 0; t < 5.4f; t += .05f) l = std::max(l, rmsDb(o, t, t + .1f));
     lev.push_back(l);
@@ -292,7 +299,7 @@ int main(int argc, char **argv) {
 
   // 5) A project keeps an edited preset (loading it must not reset the edits).
   {
-    Synth s; s.e->setParameter(s.e, s.par("Preset"), 5 / 15.f); s.run(.05);
+    Synth s; s.e->setParameter(s.e, s.par("Preset"), 5.f / (names.size() - 1)); s.run(.05);
     s.set("Cutoff", .37f); s.set("Attack", .5f); s.run(.05);
     void *c = nullptr; const VstIntPtr n = s.e->dispatcher(s.e, effGetChunk, 0, 0, &c, 0);
     std::vector<char> keep((char *)c, (char *)c + n);
@@ -317,10 +324,119 @@ int main(int argc, char **argv) {
 
   // 8) CPU, worst preset with the most voices it can have.
   { double w = 0; std::string who;
-    for (size_t p = 0; p < names.size(); ++p) { Synth s; s.e->setParameter(s.e, s.par("Preset"), p / 15.f); s.run(.05); if (plays.size() > 2) s.pick("Play", "POLY"); s.set("Drive", 1); s.set("Crunch", 1);
+    for (size_t p = 0; p < names.size(); ++p) { Synth s; s.e->setParameter(s.e, s.par("Preset"), (float)p / (names.size() - 1)); s.run(.05); if (plays.size() > 2) s.pick("Play", "POLY"); s.set("Drive", 1); s.set("Crunch", 1);
       const auto a = std::chrono::steady_clock::now(); s.run(6, {{0, 0x90, 36, 100}, {0, 0x90, 43, 100}, {0, 0x90, 48, 100}, {0, 0x90, 55, 100}});
       const double pc = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() / 6 * 100; if (pc > w) { w = pc; who = names[p]; } }
     printf("\n8) CPU: worst %.2f %% of real time on this machine (%s)\n", w, who.c_str()); }
+
+  // 9) LFOs: speed, what restarts them, where they go, and drawing. A square
+  // on VOLUME at 100 % turns the note on and off, so its edges can be timed.
+  {
+    auto gate = [](Synth &s, const char *run, const char *rate) {
+      s.plain(); s.set("Cutoff", 1); s.set("Attack", 0);
+      s.pick("L1 Shape", "SQUARE"); s.pick("L1 Run", run); s.run(.05); s.pick("L1 Rate", rate);
+      s.pick("Source 1", "LFO 1"); s.pick("Dest 1", "VOLUME"); s.set("Amount 1", 1); s.run(.05);
+    };
+    auto edges = [](const Buf &o, double t0) {  // times it goes quiet (-) or loud (+)
+      std::vector<double> e; const int w = 44; bool on = false, first = true;
+      const float top = peak(o) * .4f;
+      for (size_t i = (size_t)(t0 * SR); (i + w) * 2 < o.size(); i += w) {
+        float p = 0; for (int k = 0; k < w; ++k) p = std::max(p, fabsf(o[2 * (i + k)]));
+        const bool now = p > top;
+        if (!first && now != on) e.push_back((now ? 1 : -1) * (i / (double)SR));
+        on = now; first = false;
+      }
+      return e;
+    };
+    const double beat = 60 / g_time.tempo;
+    // every edge must be a whole number of `half` after t0
+    auto grid = [&](const std::vector<double> &e, double t0, double half, int want, const char *what) {
+      double w = 0;
+      for (double t : e) { const double x = (fabs(t) - t0) / half; w = std::max(w, fabs(x - round(x)) * half); 
+        CHECK((((long)round(x)) % 2 == 0) == (t > 0), "%s: upside down at %.3f", what, fabs(t)); }
+      CHECK(abs((int)e.size() - want) <= 1, "%s: %d edges, not %d", what, (int)e.size(), want);
+      CHECK(w < .005, "%s: an edge is %.1f ms out", what, w * 1000);
+      printf("   %-34s %3d edges, within %.1f ms\n", what, (int)e.size(), w * 1000);
+    };
+    printf("\n9) LFOs\n");
+    for (int block : {64, 512}) {
+      { Synth s; gate(s, "SYNC", "1/8"); g_play = true; g_beat = 3.3;  // the note is late and off the grid
+        grid(edges(s.run(4, {{.137, 0x90, 84, 100}, {1.21, 0x90, 84, 100}}, block), .2), -3.3 * beat, beat / 4, 44, "SYNC 1/8, song from beat 3.3"); g_play = false; }
+      { Synth s; gate(s, "SYNC TRG", "1/4 T"); g_play = true; g_beat = 1.7;
+        grid(edges(s.run(4, {{.337, 0x90, 84, 100}}, block), .36), .337, beat / 3, 31, "SYNC TRG 1/4 T from the note"); g_play = false; }
+      { Synth s; gate(s, "SYNC", "1/4");
+        CHECK(edges(s.run(4, {{0, 0x90, 84, 100}}, block), .1).size() >= 21, "SYNC stands still when the song is stopped"); }
+      { Synth s; gate(s, "TRIG", "5.0 Hz"); const float r = s.e->getParameter(s.e, s.par("L1 Rate"));
+        const double hzv = .02 * pow(2000., r);
+        grid(edges(s.run(3, {{.337, 0x90, 84, 100}}, block), .36), .337, .5 / hzv, (int)(2.66 * hzv * 2), "TRIG 5 Hz from the note"); }
+      { Synth s; gate(s, "FREE", "5.0 Hz"); const double half = .5 / (.02 * pow(2000., s.e->getParameter(s.e, s.par("L1 Rate"))));
+        auto e = edges(s.run(4, {{0, 0x90, 84, 100}, {1.111, 0x90, 84, 100}, {2.345, 0x90, 84, 100}}, block), .05);
+        for (size_t i = 0; i + 1 < e.size();)  // a new note's own attack isn't the LFO
+          if (e[i] < 0 && fabs(e[i + 1]) - fabs(e[i]) < .012) e.erase(e.begin() + i, e.begin() + i + 2); else ++i;
+        CHECK(e.size() > 30, "FREE: %d edges", (int)e.size());
+        if (e.size() > 1) { const double t0 = fabs(e[0]) + (e[0] > 0 ? 0 : half); grid(e, t0, half, (int)e.size(), "FREE 5 Hz, notes don't restart it"); } }
+      for (const char *run : {"ONE SHOT", "SYNC ONE"}) {
+        Synth s; gate(s, run, run[0] == 'O' ? "2.0 Hz" : "1/2");
+        const auto e = edges(s.run(4, {{.2, 0x90, 84, 100}, {2, 0x90, 84, 100}}, block), .21);
+        CHECK(e.size() == 3 && e[0] < 0 && e[1] > 0 && e[2] < 0 && fabs(e[1] - 2) < .01 && fabs((fabs(e[2]) - 2) - (fabs(e[0]) - .2)) < .003,
+              "%s: %d edges", run, (int)e.size());
+      }
+    }
+    // Drawing: Step picks, Level sets, Pen DRAW paints every step it passes.
+    { Synth s; s.pick("Template", "FLAT"); s.pick("Steps", "8"); s.run(.05);
+      s.pick("Step", "3"); s.run(.02); s.pick("Level", "+60%"); s.run(.02);
+      CHECK(s.text(s.par("S3")) == "+60%" && s.text(s.par("S2")) == "0%" && s.text(s.par("Template")) == "CUSTOM", "Level sets the step: %s", s.text(s.par("S3")).c_str());
+      s.pick("Step", "5"); s.run(.02); CHECK(s.text(s.par("Level")) == "0%", "Level shows the step"); CHECK(s.text(s.par("S5")) == "0%", "moving Step drew with the pen up");
+      s.pick("Level", "-80%"); s.pick("Pen", "DRAW"); s.run(.02); s.e->setParameter(s.e, s.par("Step"), 7 / 31.f); s.run(.02);
+      CHECK(s.text(s.par("Step")) == "8" && s.text(s.par("S6")) == "-80%" && s.text(s.par("S7")) == "-80%" && s.text(s.par("S8")) == "-80%", "the pen skipped a step");
+      CHECK(s.text(s.par("S3")) == "+60%" && s.text(s.par("S9")) == "0%", "the pen went too far");
+      // the drawing survives a project, and a reload doesn't redraw it
+      void *c = nullptr; const VstIntPtr n = s.e->dispatcher(s.e, effGetChunk, 0, 0, &c, 0);
+      std::vector<char> keep((char *)c, (char *)c + n);
+      Synth q; q.pick("Template", "GROWL"); q.run(.05); q.e->dispatcher(q.e, effSetChunk, 0, n, keep.data(), 0); q.run(.1);
+      for (int i = 0; i < s.e->numParams; ++i) CHECK(s.text(i) == q.text(i), "drawing reload: %s is %s, was %s", s.name(i).c_str(), q.text(i).c_str(), s.text(i).c_str());
+      // and it plays what was drawn: eight steps over a bar, read back as level
+      Synth p; p.plain(); p.set("Cutoff", 1); p.set("Attack", 0);
+      p.pick("Steps", "8"); p.pick("D Run", "SYNC TRG"); p.run(.05); p.pick("D Rate", "1 BAR"); p.pick("Source 1", "DRAWN"); p.pick("Dest 1", "VOLUME"); p.set("Amount 1", 1);
+      const int lv[8] = {100, -100, 0, 50, -50, 100, -100, 60}; p.run(.02);
+      for (int i = 0; i < 8; ++i) p.set(("S" + std::to_string(i + 1)).c_str(), (lv[i] + 100) / 200.f);
+      p.run(.05); const Buf o = p.run(beat * 8, {{0, 0x90, 84, 100}});
+      const float ref = rmsDb(o, beat * .1f, beat * .4f); double w = 0;
+      for (int i = 0; i < 16; ++i) { const double t = i * beat / 2; const float want = (lv[i % 8] + 100) / 200.f;
+        const double got = pow(10, (rmsDb(o, t + beat * .15, t + beat * .45) - ref) / 20); w = std::max(w, fabs(got - want)); }
+      printf("   drawn steps play back within %.1f %%\n", w * 100); CHECK(w < .03, "drawn steps off by %.2f", w);
+    }
+    // Templates redraw at the new length, and none is out of range.
+    { Synth s; const int t = s.par("Template"); for (int k = 1; k < 12; ++k) { s.e->setParameter(s.e, t, k / 11.f); s.pick("Steps", k % 2 ? "8" : "32"); s.run(.03);
+        float a = 1, b = 0; for (int i = 1; i <= (k % 2 ? 8 : 32); ++i) { const float v = s.e->getParameter(s.e, s.par(("S" + std::to_string(i)).c_str())); a = std::min(a, v); b = std::max(b, v); }
+        CHECK(k == 1 ? a == b : b - a > .5f, "template %s is flat", s.text(t).c_str()); } }
+    // Every source reaches the sound, and every destination.
+    auto diff = [&](const char *src, const char *dst, float amt) {
+      Buf o[2];
+      for (int k = 0; k < 2; ++k) { Synth s; s.pick("Preset", s.has("Blend") ? "Classic Rs" : "Rolling Rs"); s.run(.02); s.pick("Env Amt", "0%"); s.set("Velocity", 0); s.set("Cutoff", .5f); s.set("Reso", .3f); s.pick("Template", "GROWL"); s.pick("L1 Run", "TRIG"); s.pick("L2 Run", "TRIG"); s.set("L1 Rate", .6f); s.set("L2 Rate", .7f);
+        if (std::string(dst).find("RATE") != std::string::npos) { s.pick("Source 2", dst[0] == 'D' ? "DRAWN" : (dst[1] == '1' ? "LFO 1" : "LFO 2")); s.pick("Dest 2", "CUTOFF"); s.set("Amount 2", .8f); s.pick("D Run", "TRIG"); }
+        s.pick("Source 1", src); s.pick("Dest 1", dst); s.set("Amount 1", k ? amt : .5f); s.run(.05);
+        o[k] = s.run(1.2, {{0, 0xB0, 1, 90}, {0, 0xD0, 90, 0}, {.05, 0x90, 43, 60}}); }
+      CHECK(finite(o[1]) && peak(o[1]) <= .971f, "%s to %s", src, dst);
+      double d = 0, r = 0; for (size_t i = 0; i < o[0].size(); ++i) { d += pow(o[0][i] - o[1][i], 2); r += pow(o[0][i], 2); }
+      return 10 * log10(d / r + 1e-12); };
+    std::vector<std::string> srcs, dsts;
+    { Synth s; for (int w = 0; w < 2; ++w) { const int p = s.par(w ? "Dest 1" : "Source 1"); auto &v = w ? dsts : srcs;
+        for (int i = 0; i <= 400; ++i) { s.e->setParameter(s.e, p, i / 400.f); if (v.empty() || v.back() != s.text(p)) v.push_back(s.text(p)); } } }
+    CHECK(srcs.size() == 11 && dsts.size() >= 12, "%d sources, %d destinations", (int)srcs.size(), (int)dsts.size());
+    for (size_t i = 1; i < srcs.size(); ++i) { const double d = diff(srcs[i].c_str(), "CUTOFF", .9f); CHECK(d > -30, "%s does nothing (%.0f dB)", srcs[i].c_str(), d); }
+    for (size_t i = 1; i < dsts.size(); ++i) { const double d = diff("LFO 2", dsts[i].c_str(), .95f); 
+      const bool idle = dsts[i] == "PWM" || dsts[i] == "DIVE";  // PWM has no part in REESE; Dive only moves a note's start
+      CHECK(d > -35 || idle, "%s does nothing (%.0f dB)", dsts[i].c_str(), d); }
+    // Clicks, on the dark low tone.
+    auto lc = [&](const char *shape, const char *dst, float amt, const char *what, float lim) {
+      const float c = click([&](Synth &s) { s.pick("L1 Shape", shape); s.pick("L1 Run", "FREE"); s.pick("L1 Rate", "2.0 Hz"); s.pick("Source 1", "LFO 1"); s.pick("Dest 1", dst); s.set("Amount 1", .5f + amt / 2); }, line);
+      printf("   %-34s %6.1f dB above 4 kHz\n", what, c); CHECK(c < lim, "%s clicks: %.1f", what, c); };
+    lc("SINE", "CUTOFF", .3f, "sine on Cutoff", -44); lc("SQUARE", "CUTOFF", .3f, "square on Cutoff", -40);
+    lc("SINE", "VOLUME", 1, "sine on Volume", -44); lc("SQUARE", "VOLUME", 1, "square on Volume (gate)", -40);
+    lc("SAW UP", "PITCH", .4f, "saw on Pitch", -40); lc("S+H", "RESO", .5f, "random on Reso", -40);
+    lc("SQUARE", "DRIVE", .5f, "square on Drive", -40);
+  }
 
   printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

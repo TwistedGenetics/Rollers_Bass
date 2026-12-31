@@ -5,7 +5,7 @@
     python3 mpc-sample/tools/sxl_package.py mpc-sample/<Name> --sdk <Akai SDK> -o <zip>
 
 The project is built first with the SDK's build.py. Its pages.json names the pages: every three parameters, in order,
-are one page, K1 K2 K3. The zip holds one folder:
+are one page, K1 K2 K3. The 32 drawn steps come after them: they are the picture on the DRAW pages. The zip holds one folder:
   plugin.json, <slug>-arm64.so, version.xml, LICENSE, INSTALL.txt
   SXL Skin/      the drawn screen: three big controls a page, dark text on a light background. SXL shrinks a
                  full-size MPC screen (1280 wide) to the MPC Sample's 320, so 124 px here is 31 px there.
@@ -27,6 +27,7 @@ BG, INK, SOFT, TRACK, ACCENT = "#f6f5f0", "#101010", "#3c3c3c", "#cfcdc4", "#0a4
 FRAMES, KNOB = 33, 196
 COL_W = 400
 COL_X = [24, 440, 856]
+STEPS, BAR_W, BAR_H, BAR_X, BAR_Y = 32, 38, 196, 32, 134  # the drawing
 
 
 def bounds(b, hw="No", invalid="Show", when="Always"):
@@ -68,6 +69,55 @@ def knob_component():
                 act("Enter Pressed", "Show Overlay", "", "knob overlay")])
 
 
+def slim_component():
+    """A control without its knob, for under the drawing."""
+    kids = knob_component()["componentsData"]
+    kids[0]["bounds"]["bounds"] = f"0 0 {COL_W} 260"
+    kids[3]["bounds"]["bounds"] = f"0 112 {COL_W} 144"
+    c = knob_component()
+    c["componentsData"] = [kids[0], kids[1], kids[3]]
+    return c
+
+
+def strip(name, image, frames, box, param):
+    """A picture that follows a parameter."""
+    return part(name, "Knob", {"version": 5, "knobType": "FilmStrip", "filmStrip": image, "numFrames": frames, "invert": False,
+                               "dragOrientation": "Vertical", "handleName": "Data"}, box,
+                remap=[{"key": "Data", "value": f"Parameter {param}"}])
+
+
+def bar_strip():
+    """One step, -100 to +100 %, drawn from the middle."""
+    n = FRAMES
+    out = Image.new("RGBA", (BAR_W, BAR_H * n), (0, 0, 0, 0))
+    d = ImageDraw.Draw(out)
+    for f in range(n):
+        top, mid = f * BAR_H, f * BAR_H + BAR_H // 2
+        y = mid - round((2 * f / (n - 1) - 1) * (BAR_H // 2 - 4))
+        d.rectangle((3, min(y, mid) - 3, BAR_W - 4, max(y, mid) + 3), fill=ACCENT)
+    return png(out)
+
+
+def cursor_strip():
+    """Which step Step is on: a marker above the bars."""
+    out = Image.new("RGBA", (BAR_W * STEPS, 22 * STEPS), (0, 0, 0, 0))
+    d = ImageDraw.Draw(out)
+    for f in range(STEPS):
+        x = f * BAR_W
+        d.polygon([(x, f * 22 + 1), (x + BAR_W - 1, f * 22 + 1), (x + BAR_W // 2, f * 22 + 20)], fill=INK)
+    return png(out)
+
+
+def length_strip():
+    """How many steps play: a line below the bars."""
+    n = STEPS - 1
+    out = Image.new("RGBA", (BAR_W * STEPS, 14 * n), (0, 0, 0, 0))
+    d = ImageDraw.Draw(out)
+    for f in range(n):
+        d.rectangle((0, f * 14 + 2, (f + 2) * BAR_W - 1, f * 14 + 11), fill=INK)
+    return png(out)
+
+
 def knob_strip():
     k = 4
     out = Image.new("RGBA", (KNOB, KNOB * FRAMES), (0, 0, 0, 0))
@@ -94,15 +144,19 @@ def png(im):
     return b.getvalue()
 
 
-def background(title, n, total, fonts):
+def background(title, n, total, fonts, drawing=False):
     im = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(im)
     f = ImageFont.truetype(str(fonts / "TitilliumWeb-Bold.ttf"), 84)
     d.rectangle((0, 0, W, 104), fill="#e2dfd4")
     d.text((36, 50), title, font=f, fill=INK, anchor="lm")
     d.text((W - 36, 50), f"{n}/{total}", font=f, fill=SOFT, anchor="rm")
+    if drawing:
+        for i in range(0, STEPS + 1, 4):
+            d.line((BAR_X + i * BAR_W, BAR_Y, BAR_X + i * BAR_W, BAR_Y + BAR_H), fill=TRACK, width=8 if i % 16 == 0 else 4)
+        d.line((BAR_X, BAR_Y + BAR_H // 2, BAR_X + STEPS * BAR_W, BAR_Y + BAR_H // 2), fill=TRACK, width=4)
     for x in (432, 848):
-        d.line((x, 120, x, H - 20), fill=TRACK, width=4)
+        d.line((x, 364 if drawing else 120, x, H - 20), fill=TRACK, width=4)
     return png(im)
 
 
@@ -118,8 +172,12 @@ def main():
     pages = json.loads((proj / "pages.json").read_text())
     folder = f"{man['manufacturer']} - VST - {man['name']}"
     built = proj / "build" / folder
-    if len(pages) * 3 != len(params):
+    first = len(pages) * 3  # the drawn steps, on no page of their own
+    if [p["name"] for p in params[first:]] != [f"S{i + 1}" for i in range(STEPS)]:
         sys.exit(f"{len(pages)} pages for {len(params)} parameters")
+    if len(pages) > 32:
+        sys.exit("more than 32 pages")
+    where = {p["name"]: i for i, p in enumerate(params)}
     if len({p["name"] for p in params}) != len(params):
         sys.exit("two parameters share a name")
     lib = (built / man["file64"]).read_bytes()
@@ -134,16 +192,24 @@ def main():
     if man["format"] != "vst2" or man["kind"] != "instrument" or len(man["uid"]) != 4:
         sys.exit("SXL needs a vst2 instrument with a four-letter uid")
 
-    defs, tabs, plain, sample, files = [{"key": "bigKnob", "value": knob_component()}], [], [], [], {}
+    defs = [{"key": "bigKnob", "value": knob_component()}, {"key": "slimKnob", "value": slim_component()}]
+    tabs, plain, sample, files = [], [], [], {}
     fonts = Path(a.sdk) / "tools/fonts"
     for n, title in enumerate(pages):
         key = f"{title}|{title}"
         bg = f"bg_{n + 1}.png"
-        files[bg] = background(title, n + 1, len(pages), fonts)
+        drawing = title.startswith("DRAW")
+        files[bg] = background(title, n + 1, len(pages), fonts, drawing)
         kids = [part("Background", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": bg}, f"0 0 {W} {H}")]
+        if drawing:
+            kids += [strip(f"Bar {i + 1}", "bar.png", FRAMES, f"{BAR_X + i * BAR_W} {BAR_Y} {BAR_W} {BAR_H}", first + i)
+                     for i in range(STEPS)]
+            kids.append(strip("Cursor", "cursor.png", STEPS, f"{BAR_X} {BAR_Y - 24} {BAR_W * STEPS} 22", where["Step"]))
+            kids.append(strip("Length", "length.png", STEPS - 1, f"{BAR_X} {BAR_Y + BAR_H + 4} {BAR_W * STEPS} 14", where["Steps"]))
         for i in range(3):
             p = params[n * 3 + i]
-            kids.append(part(p["name"], "bigKnob", {"version": 1, "handleName": "Data"}, f"{COL_X[i]} 116 {COL_W} 508",
+            kids.append(part(p["name"], "slimKnob" if drawing else "bigKnob", {"version": 1, "handleName": "Data"},
+                             f"{COL_X[i]} 360 {COL_W} 260" if drawing else f"{COL_X[i]} 116 {COL_W} 508",
                              remap=[{"key": "Data", "value": f"Parameter {n * 3 + i}"}], hw="Yes", invalid="Hide"))
         defs.append({"key": key, "value": component(kids, "ff" + BG.lstrip("#"))})
         tabs.append({"version": 3, "tabName": title, "fnKeyIndex": n, "fnKeySubIndex": 0, "qlinkBoundsData": ["0 0 0 0"],
@@ -151,7 +217,9 @@ def main():
         plain.append({"tabName": title, "controls": [{"value": f"Parameter {n * 3 + i}"} for i in range(3)]})
         sample.append({"name": title, "params": [{"name": params[n * 3 + i]["name"], "label": params[n * 3 + i]["name"].upper()[:9]}
                                                  for i in range(3)]})
-    files["big_knob.png"] = knob_strip()
+    # SXL puts whatever is on no page on pages of its own, so the steps get a named one
+    plain.append({"tabName": "STEPS", "controls": [{"value": f"Parameter {first + i}"} for i in range(STEPS)]})
+    files.update({"big_knob.png": knob_strip(), "bar.png": bar_strip(), "cursor.png": cursor_strip(), "length.png": length_strip()})
     skin = {"pageData": {"version": 1, "componentDefinitions": {"version": 2, "importFiles": [
         "/usr/share/Akai/Content/Synths/Generic/Generic Knob Overlay.json",
         "/usr/share/Akai/Content/Synths/Generic/Generic Menu Overlay.json"], "localComponentDefinitions": defs},
