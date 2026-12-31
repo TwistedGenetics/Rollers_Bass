@@ -172,8 +172,14 @@ def main():
     pages = json.loads((proj / "pages.json").read_text())
     folder = f"{man['manufacturer']} - VST - {man['name']}"
     built = proj / "build" / folder
-    first = len(pages) * 3  # the drawn steps, on no page of their own
-    if [p["name"] for p in params[first:]] != [f"S{i + 1}" for i in range(STEPS)]:
+    # MOTION pages are the last parameters, but come early; the drawn steps before them have no page of their own
+    motion = [t for t in pages if t.startswith("MOTION")]
+    first = (len(pages) - len(motion)) * 3
+    order = iter(range(first))
+    late = iter(range(first + STEPS, len(params)))
+    shown = [[next(late if t in motion else order, None) for _ in range(3)] for t in pages]
+    if [p["name"] for p in params[first:first + STEPS]] != [f"S{i + 1}" for i in range(STEPS)] or \
+            sorted(i for s in shown for i in s if i is not None) != [*range(first), *range(first + STEPS, len(params))]:
         sys.exit(f"{len(pages)} pages for {len(params)} parameters")
     if len(pages) > 32:
         sys.exit("more than 32 pages")
@@ -207,15 +213,15 @@ def main():
             kids.append(strip("Cursor", "cursor.png", STEPS, f"{BAR_X} {BAR_Y - 24} {BAR_W * STEPS} 22", where["Step"]))
             kids.append(strip("Length", "length.png", STEPS - 1, f"{BAR_X} {BAR_Y + BAR_H + 4} {BAR_W * STEPS} 14", where["Steps"]))
         for i in range(3):
-            p = params[n * 3 + i]
+            p = params[shown[n][i]]
             kids.append(part(p["name"], "slimKnob" if drawing else "bigKnob", {"version": 1, "handleName": "Data"},
                              f"{COL_X[i]} 360 {COL_W} 260" if drawing else f"{COL_X[i]} 116 {COL_W} 508",
-                             remap=[{"key": "Data", "value": f"Parameter {n * 3 + i}"}], hw="Yes", invalid="Hide"))
+                             remap=[{"key": "Data", "value": f"Parameter {shown[n][i]}"}], hw="Yes", invalid="Hide"))
         defs.append({"key": key, "value": component(kids, "ff" + BG.lstrip("#"))})
         tabs.append({"version": 3, "tabName": title, "fnKeyIndex": n, "fnKeySubIndex": 0, "qlinkBoundsData": ["0 0 0 0"],
                      "componentName": key, "initialSize": f"0 0 {W} {H}", "scale": 1.0})
-        plain.append({"tabName": title, "controls": [{"value": f"Parameter {n * 3 + i}"} for i in range(3)]})
-        sample.append({"name": title, "params": [{"name": params[n * 3 + i]["name"], "label": params[n * 3 + i]["name"].upper()[:9]}
+        plain.append({"tabName": title, "controls": [{"value": f"Parameter {shown[n][i]}"} for i in range(3)]})
+        sample.append({"name": title, "params": [{"name": params[shown[n][i]]["name"], "label": params[shown[n][i]]["name"].upper()[:9]}
                                                  for i in range(3)]})
     # SXL puts whatever is on no page on pages of its own, so the steps get a named one
     plain.append({"tabName": "STEPS", "controls": [{"value": f"Parameter {first + i}"} for i in range(STEPS)]})

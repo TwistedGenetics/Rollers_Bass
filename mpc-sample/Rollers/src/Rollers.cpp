@@ -24,7 +24,7 @@ enum Params {
   kRelease, kVelocity, kVolume,   // AMP 2
   kGlide, kPlay, kBend,           // PLAY
   kPreset, kOctave, kFine,        // PRESET
-  kNumParams                      // then sxl_mod.h's: LFOs, drawn LFO, matrix, steps
+  kNumParams                      // then sxl_mod.h's: LFOs, drawn LFO, matrix, steps, then sxl_motion.h's
 };
 constexpr int kNumSound = kPlay + 1;  // what a preset sets
 
@@ -91,7 +91,7 @@ class RollersSynth : public sxl::SxlSynth {
     i.name = "Rollers";
     i.vendor = "Twisted Genetics";
     i.uniqueId = MPC_FOURCC('T', 'G', 'r', 'l');
-    i.version = 200;
+    i.version = 300;
     i.isInstrument = true;
     i.numInputs = 0;
     i.numOutputs = 2;
@@ -133,18 +133,22 @@ class RollersSynth : public sxl::SxlSynth {
     addParam(intParam("octave", "Octave", -3, 3, 0));
     addParam(floatParam("fine", "Fine", -100, 100, 0, "", 0));
     addModParams();
-    if (numParams() != kNumParams + sxl::kNumModParams) mpc::log("Rollers: parameter count mismatch");
+    addMotionParams();
+    if (numParams() != kNumParams + sxl::kNumModParams + sxl::kNumMotionParams) mpc::log("Rollers: parameter count mismatch");
     for (int k = 0; k < kNumPresets; ++k) {
       std::vector<float> v(kPresets[k].v, kPresets[k].v + kNumSound);
       v.insert(v.end(), {2.f, (float)k, 0.f, 0.f});
       const std::vector<float> m = modOf(k).values();
       v.insert(v.end(), m.begin(), m.end());
+      const std::vector<float> r = motionDefaults();
+      v.insert(v.end(), r.begin(), r.end());
       addProgram(kPresets[k].name, v);
     }
     osc_.init();
   }
 
   bool formatValue(int i, float v, std::string &out) override {
+    if (i >= moBase()) return formatMotion(i - moBase(), v, out);
     if (i >= kNumParams) return formatMod(i - kNumParams, v, out);
     switch (i) {
       case kCutoff: out = sxl::hzText(v); return true;
@@ -169,23 +173,23 @@ class RollersSynth : public sxl::SxlSynth {
     for (int i = 0; i < sxl::kNumModParams; ++i) set(kNumParams + i, m[(size_t)i]);
   }
   void readCommon(sxl::Common &c) override {
-    c.cutoff = get(kCutoff); c.reso = get(kReso) * 0.01f;
-    c.envAmt = get(kEnvAmt) * 0.01f; c.envDecayMs = get(kEnvDecay); c.filterType = getInt(kFiltType);
-    c.attackMs = get(kAttack); c.decayMs = get(kDecay); c.sustain = get(kSustain) * 0.01f; c.releaseMs = get(kRelease);
-    c.velocity = get(kVelocity) * 0.01f; c.volume = sxl::volumeGain(get(kVolume));
-    c.glideMs = get(kGlide); c.playMode = getInt(kPlay); c.bendRange = get(kBend);
-    c.transpose = 12.f * getInt(kOctave) + get(kFine) * 0.01f;
+    c.cutoff = live(kCutoff); c.reso = live(kReso) * 0.01f;
+    c.envAmt = live(kEnvAmt) * 0.01f; c.envDecayMs = live(kEnvDecay); c.filterType = getInt(kFiltType);
+    c.attackMs = live(kAttack); c.decayMs = live(kDecay); c.sustain = live(kSustain) * 0.01f; c.releaseMs = live(kRelease);
+    c.velocity = live(kVelocity) * 0.01f; c.volume = sxl::volumeGain(live(kVolume));
+    c.glideMs = live(kGlide); c.playMode = getInt(kPlay); c.bendRange = live(kBend);
+    c.transpose = 12.f * getInt(kOctave) + live(kFine) * 0.01f;
   }
   void readEngineParams() override {
-    osc_.setParam(Rollers::kBlend, (int)std::lround(get(kBlend) * 10.23f));
-    osc_.setParam(Rollers::kDetune, (int)std::lround(get(kDetune) * 10.23f));
+    osc_.setParam(Rollers::kBlend, (int)std::lround(live(kBlend) * 10.23f));
+    osc_.setParam(Rollers::kDetune, (int)std::lround(live(kDetune) * 10.23f));
     osc_.setParam(Rollers::kSubShape, getInt(kSubShape));
-    osc_.setParam(Rollers::kDrop, getInt(kDrop));
-    osc_.setParam(Rollers::kDropTime, getInt(kDropTime));
+    osc_.setParam(Rollers::kDrop, (int)std::lround(live(kDrop)));
+    osc_.setParam(Rollers::kDropTime, (int)std::lround(live(kDropTime)));
     osc_.setParam(Rollers::kVoices, getInt(kVoices));
-    osc_.setParam(Rollers::kDrift, getInt(kDrift));
-    osc_.setParam(Rollers::kDrive, getInt(kDrive));
-    osc_.setParam(Rollers::kCrunch, getInt(kCrunch));
+    osc_.setParam(Rollers::kDrift, (int)std::lround(live(kDrift)));
+    osc_.setParam(Rollers::kDrive, (int)std::lround(live(kDrive)));
+    osc_.setParam(Rollers::kCrunch, (int)std::lround(live(kCrunch)));
     osc_.setParam(Rollers::kMode, getInt(kMode));
   }
   void engineReset() override { osc_.init(); readEngineParams(); }

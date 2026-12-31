@@ -11,6 +11,7 @@
 
 #include "mpc_plugin.h"
 #include "sxl_mod.h"
+#include "sxl_motion.h"
 #include "dsp/adsr.h"
 #include "dsp/svf.h"
 
@@ -88,6 +89,11 @@ class SxlSynth : public mpc::Plugin {
 
   void reset() override {
     for (Voice &v : v_) { v.key = -1; v.sustained = false; v.amp.reset(); v.f1.reset(); v.f2.reset(); v.fenv = 0.f; }
+    if (staged_) { std::copy(loaded_, loaded_ + Motion::kLanes, mo_.lane); mo_.newest = -1; staged_ = false; }
+    mo_.recording = false;
+    if (getInt(moBase() + kRec) != kRecOff) set(moBase() + kRec, kRecOff);
+    rec_ = kRecOff;
+    readMotion();
     stack_.clear();
     pedal_ = false;
     bend_ = bendNow_ = 0.f;
@@ -109,9 +115,11 @@ class SxlSynth : public mpc::Plugin {
       preset_ = p;
       loadPreset(p);
       syncDrawing();
+      snapshot();  // the preset moved the knobs, not a hand
       redraw_ = true;
     }
     drawing();
+    motion(ctx);
     readMod(ctx.transport);
     if (sinceDraw_ < 1000000) sinceDraw_ += ctx.numFrames;
     if (redraw_ && sinceDraw_ > 4410) {  // ten times a second is plenty
@@ -119,24 +127,36 @@ class SxlSynth : public mpc::Plugin {
       sinceDraw_ = 0;
       requestDisplayUpdate();
     }
-    const Common old = c_;
-    readCommon(c_);
-    if (c_.playMode != old.playMode) releaseAll();
-    if (kill_) { c_.releaseMs = 4.f; kill_ = activeVoices() > 0; }
-    readEngineParams();
-    for (Voice &v : v_) v.amp.set(c_.attackMs, c_.decayMs, c_.sustain, c_.releaseMs);
+    const int oldMode = c_.playMode;
+    readKnobs();
+    if (c_.playMode != oldMode) releaseAll();
 
-    int ev = 0;
+    const bool moving = mo_.any() && mo_.play != kPlayOff;
+    int ev = 0, since = 0;
     for (int pos = 0; pos < ctx.numFrames;) {
       while (ev < ctx.numMidiEvents && ctx.midi[ev].sampleOffset <= pos) midi(ctx.midi[ev++]);
       int n = std::min(kChunk, ctx.numFrames - pos);
       if (ev < ctx.numMidiEvents) n = std::min(n, ctx.midi[ev].sampleOffset - pos);
       const bool playing = ctx.transport.valid && ctx.transport.playing && ctx.transport.ppqValid;
-      moveLfos(n, playing ? std::max(0.0, ctx.transport.ppqPos + pos * bpm_ / 60.0 / kRate) : -1.0);
+      const double song = playing ? std::max(0.0, ctx.transport.ppqPos + pos * bpm_ / 60.0 / kRate) : -1.0;
+      mo_.move(n, kRate, bpm_, song);
+      if (moving && (since += n) >= 64) { since = 0; readMod(ctx.transport); readKnobs(); }  // recorded moves: every 1.5 ms
+      moveLfos(n, song);
       renderChunk(ctx.outputs[0] + pos, n);
       std::memcpy(ctx.outputs[1] + pos, ctx.outputs[0] + pos, sizeof(float) * (size_t)n);  // mono
       pos += n;
     }
+    if (mo_.recording && mo_.take(ctx.numFrames * bpm_ / 60.0 / kRate, [this](int k) { return getNormalised(k); })) {
+      if (getInt(moBase() + kMPlay) == kPlayOff) set(moBase() + kMPlay, kPlayLoop);
+      set(moBase() + kRec, rec_ = kRecOff);
+      redraw_ = true;
+    }
+  }
+
+  // The recorded moves live in the project beside the parameters.
+  void saveExtraState(std::vector<uint8_t> &out) override { mo_.save(out); }
+  void loadExtraState(const uint8_t *data, size_t size) override {
+    staged_ = Motion::load(data, size, modBase() + kStep0, loaded_);  // reset() takes it, on the audio thread
   }
 
   int activeVoices() const {
@@ -200,6 +220,32 @@ class SxlSynth : public mpc::Plugin {
     }
     for (int i = 0; i < kSteps; ++i)
       addParam(floatParam(("s" + std::to_string(i + 1)).c_str(), ("S" + std::to_string(i + 1)).c_str(), -100, 100, d[(size_t)(kStep0 + i)], "", 0));
+  }
+
+  // The recorder's parameters: after the ones above.
+  int moBase() const { return modBase() + kNumModParams; }
+  void addMotionParams() {
+    using namespace mpc;
+    addParam(choiceParam("rec", "Rec", {"OFF", "ARM", "REC"}, kRecOff));
+    addParam(choiceParam("mlength", "Length", {"1 BEAT", "2 BEATS", "1 BAR", "2 BARS", "4 BARS", "8 BARS"}, 3));
+    addParam(choiceParam("mplay", "Playback", {"OFF", "LOOP", "NOTE", "ONCE"}, kPlayLoop));
+    addParam(choiceParam("mspeed", "Speed", {"x1/4", "x1/2", "x1", "x2", "x4"}, 2));
+    addParam(floatParam("mdepth", "Depth", 0, 200, 100, "", 0));
+    addParam(choiceParam("mclear", "Clear", {"-", "LAST", "ALL"}, 0));
+  }
+  static std::vector<float> motionDefaults() { return {kRecOff, 3, kPlayLoop, 2, 100, 0}; }
+  bool formatMotion(int k, float v, std::string &out) {
+    if (k == kMDepth) { out = std::to_string((int)std::lround(v)) + "%"; return true; }
+    if (k == kRec && v < 0.5f && mo_.any()) {  // how many knobs it holds
+      const int n = mo_.count();
+      out = std::to_string(n) + (n == 1 ? " KNOB" : " KNOBS");
+      return true;
+    }
+    return false;
+  }
+  // A parameter's value with any recorded move on top. The engine reads these.
+  float live(int i) const {
+    return mo_.any() && mo_.play != kPlayOff ? param(i).toPlain(mo_.position(i, getNormalised(i))) : get(i);
   }
 
   // Value text for the parameters above; k is counted from modBase().
@@ -271,6 +317,65 @@ class SxlSynth : public mpc::Plugin {
       redraw_ = true;
     }
   }
+  void readKnobs() {
+    readCommon(c_);
+    if (kill_) { c_.releaseMs = 4.f; kill_ = activeVoices() > 0; }
+    readEngineParams();
+    for (Voice &v : v_) v.amp.set(c_.attackMs, c_.decayMs, c_.sustain, c_.releaseMs);
+  }
+
+  // What can be recorded: every smooth control of the synth, the LFOs and the matrix.
+  bool recordable(int i) const {
+    const int k = i - modBase();
+    return i < modBase() + kStep0 && k != kDLevel && param(i).kind == mpc::Param::Kind::Float;
+  }
+  void snapshot() { for (int i = 0; i < std::min((int)Motion::kMaxKnobs, modBase() + kStep0); ++i) mo_.before[i] = getNormalised(i); }
+  void readMotion() {
+    const int b = moBase();
+    if (!mo_.recording) {  // one pass, one clock
+      mo_.play = getInt(b + kMPlay);
+      mo_.speed = kMSpeeds[getInt(b + kMSpeed)];
+    }
+    mo_.depth = get(b + kMDepth) * 0.01f;
+  }
+  void motion(const mpc::ProcessContext &ctx) {
+    const int b = moBase(), rec = getInt(b + kRec), clear = getInt(b + kMClear);
+    readMotion();
+    if (clear) {
+      if (mo_.recording) { mo_.recording = false; set(b + kRec, rec_ = kRecOff); }
+      if (clear == 2) mo_.clear(); else mo_.clearLast();
+      set(b + kMClear, 0.f);
+      redraw_ = true;
+      return;
+    }
+    const mpc::Transport &t = ctx.transport;
+    mo_.songBeats = t.valid && t.playing && t.ppqValid ? std::max(0.0, t.ppqPos) : -1.0;
+    if (rec != rec_) {
+      if (rec == kRecOff && mo_.recording) mo_.finish([this](int k) { return getNormalised(k); });  // stopped by hand
+      if (rec != kRecOff && rec_ == kRecOff) snapshot();
+      if (rec == kRecOn && !mo_.recording) mo_.begin(kMBeats[getInt(b + kMLength)]);
+      rec_ = rec;
+      redraw_ = true;
+    }
+    if (rec_ == kRecOff) return;
+    if (rec_ == kRecArm && mo_.play >= kPlayNote && !mo_.recording) {  // the note starts it
+      snapshot();
+      return;
+    }
+    for (int i = 0; i < std::min((int)Motion::kMaxKnobs, modBase() + kStep0); ++i) {
+      const float now = getNormalised(i);
+      if (std::fabs(now - mo_.before[i]) < 1e-5f || !recordable(i)) continue;
+      if (!mo_.recording) startRec();
+      mo_.moved(i, mo_.before[i]);
+      mo_.before[i] = now;
+    }
+  }
+  void startRec() {
+    mo_.begin(kMBeats[getInt(moBase() + kMLength)]);
+    set(moBase() + kRec, rec_ = kRecOn);
+    redraw_ = true;
+  }
+
   void syncDrawing() {
     const int b = modBase();
     template_ = getInt(b + kTemplate); length_ = getInt(b + kDLength); step_ = getInt(b + kDStep); level_ = get(b + kDLevel);
@@ -282,25 +387,25 @@ class SxlSynth : public mpc::Plugin {
     const int b = modBase();
     auto read = [&](Lfo &l, int shape, int rate, int run, int phase) {
       if (shape >= 0) l.shape = getInt(b + shape);
-      l.rate = get(b + rate);
+      l.rate = live(b + rate);
       l.run = getInt(b + run);
-      l.phase = get(b + phase) * 0.01f;
+      l.phase = live(b + phase) * 0.01f;
     };
     read(l1_, kL1Shape, kL1Rate, kL1Run, kL1Phase);
     read(l2_, kL2Shape, kL2Rate, kL2Run, kL2Phase);
     read(draw_, -1, kDRate, kDRun, kDPhase);
     l1_.id = 1u; l2_.id = 2u;
-    for (int i = 0; i < kSteps; ++i) steps_[i] = get(b + kStep0 + i) * 0.01f;
+    for (int i = 0; i < kSteps; ++i) steps_[i] = live(b + kStep0 + i) * 0.01f;
     draw_.steps = steps_;
     draw_.length = getInt(b + kDLength);
-    draw_.smooth = get(b + kDSmooth) * 0.01f;
-    fadeMs_ = get(b + kFadeIn);
+    draw_.smooth = live(b + kDSmooth) * 0.01f;
+    fadeMs_ = live(b + kFadeIn);
     any_ = false;
     for (int i = 0; i < kSlots; ++i) {
       Slot &s = slot_[i];
       s.src = getInt(b + kSlot0 + i * 3);
       s.dst = getInt(b + kSlot0 + i * 3 + 1);
-      s.amt = get(b + kSlot0 + i * 3 + 2) * 0.01f;
+      s.amt = live(b + kSlot0 + i * 3 + 2) * 0.01f;
       if (s.src == kSrcOff || s.dst == kDstOff || s.dst >= numDest_) s.amt = 0.f;
       any_ = any_ || s.amt != 0.f;
     }
@@ -390,6 +495,8 @@ class SxlSynth : public mpc::Plugin {
     for (Lfo *l : {&l1_, &l2_, &draw_}) if (perNote(l->run)) { l->restart(); restarted = true; }
     if (restarted && fresh && activeVoices() <= 1) snapLfos_ = true;  // nothing else sounds: start right on the shape
     fade_ = 0.f;
+    if (!mo_.recording) mo_.noteBeats = 0.0;  // a pass isn't cut short by the next note
+    if (rec_ == kRecArm && mo_.play >= kPlayNote && !mo_.recording) startRec();
     engineTrigger(i, fresh);
   }
 
@@ -523,6 +630,10 @@ class SxlSynth : public mpc::Plugin {
   float wheel_ = 0.f, pressure_ = 0.f, fade_ = 1.f, fadeMs_ = 0.f, level_ = 0.f;
   bool any_ = false, snapLfos_ = true, redraw_ = false;
   int numDest_ = 0, template_ = 0, length_ = 16, step_ = 1, beats_ = -1, sinceDraw_ = 0;
+  Motion mo_;
+  Motion::Lane loaded_[Motion::kLanes];
+  bool staged_ = false;
+  int rec_ = kRecOff;
   uint32_t noteCount_ = 0, drawSeed_ = 1;
   double bpm_ = 120.0;
 };

@@ -438,6 +438,71 @@ int main(int argc, char **argv) {
     lc("SQUARE", "DRIVE", .5f, "square on Drive", -40);
   }
 
+  // 10) Recording knob moves. The level of a held tone shows what Volume does.
+  {
+    printf("\n10) Recorded moves\n");
+    const double beat = 60 / g_time.tempo, bar = beat * 4;
+    auto ready = [](Synth &s, const char *play) {
+      s.plain(); s.set("Cutoff", 1); s.set("Attack", 0); s.set("Volume", .5f); s.pick("Length", "1 BAR"); s.pick("Playback", play); s.run(.1); s.pick("Rec", "ARM"); s.run(.05);
+      CHECK(s.text(s.par("Rec")) == "ARM", "Rec should wait"); };
+    auto wave = [&](double t) { return (float)(.5 + .3 * sin(2 * M_PI * t / bar) + .1 * sin(6 * M_PI * t / bar)); };
+    auto shape = [](const Buf &o, double t0, double len) { std::vector<float> v; for (int i = 0; i < 40; ++i) v.push_back(rmsDb(o, t0 + len * i / 40, t0 + len * (i + 1) / 40)); return v; };
+    auto off = [](const std::vector<float> &a, const std::vector<float> &b) { float w = 0; for (size_t i = 0; i < a.size(); ++i) w = std::max(w, fabsf(a[i] - b[i])); return w; };
+    std::vector<Ev> on = {{0, 0x90, 84, 100}};
+    for (int block : {64, 512}) {
+      // LOOP with the song: the move starts late, off the beat
+      Synth s; ready(s, "LOOP"); g_play = true; g_beat = 5.3;
+      const double t0 = .5, song0 = 5.3 * beat;
+      const Buf o = s.run(t0 + bar * 3.2, on, block, [&](float t) { if (t >= t0 && t < t0 + bar) s.set("Volume", wave(t - t0)); });
+      const float w = off(shape(o, t0 + bar * .1, bar * .85), shape(o, t0 + bar * 1.1, bar * .85));
+      printf("   LOOP: the next bar is within %.2f dB of what was played (block %d)\n", w, block);
+      CHECK(w < (block == 64 ? .5f : 1.f), "LOOP: %.2f dB from what was played", w);
+      CHECK(off(shape(o, t0 + bar * 1.1, bar), shape(o, t0 + bar * 2.1, bar)) < .2f, "LOOP: bars differ");
+      CHECK(s.text(s.par("Rec")) == "1 KNOB", "Rec shows %s", s.text(s.par("Rec")).c_str());
+      // stop, start the song elsewhere: the move is where it was in the bar
+      g_beat = 0; const Buf o2 = s.run(bar * 4, on, block);
+      const double at = fmod(song0 + t0, bar);  // the bar position it began at
+      CHECK(off(shape(o2, at + bar * 1.1, bar * .85), shape(o, t0 + bar * 1.1, bar * .85)) < .3f, "LOOP: lost its place in the bar");
+      // in the project
+      void *c = nullptr; const VstIntPtr n = s.e->dispatcher(s.e, effGetChunk, 0, 0, &c, 0); std::vector<char> keep((char *)c, (char *)c + n);
+      { Synth q; q.run(.05); q.e->dispatcher(q.e, effSetChunk, 0, n, keep.data(), 0); g_beat = 0; q.run(.0); const Buf o3 = q.run(bar * 4, on, block);
+        CHECK(off(shape(o2, bar, bar * 2), shape(o3, bar, bar * 2)) < .1f, "the project lost the move");
+        CHECK(q.text(q.par("Rec")) == "1 KNOB", "project: %s", q.text(q.par("Rec")).c_str());
+        q.suspend(); q.resume(); CHECK(q.text(q.par("Rec")) == "1 KNOB", "stopping the audio lost it"); }
+      // turning the knob afterwards shifts it, Depth 0 stills it, Clear removes it
+      s.set("Volume", wave(0) + .15f); g_beat = 0; const Buf up = s.run(bar * 2, on, block);
+      { const auto a = shape(o2, bar, bar * .9), b = shape(up, bar, bar * .9); float lo = 99; for (size_t i = 0; i < a.size(); ++i) lo = std::min(lo, b[i] - a[i]); CHECK(lo > .8f, "the knob should lift the whole move (%.1f)", lo); }
+      s.pick("Depth", "0%"); g_beat = 0; { const auto a = shape(s.run(bar * 2, on, block), bar, bar * .9); CHECK(off(a, std::vector<float>(40, a[0])) < .3f, "Depth 0 still moves"); }
+      s.pick("Depth", "100%");
+      s.pick("Rec", "ARM"); s.run(.05); s.run(bar * 1.2, {}, block, [&](float t) { s.set("Cutoff", .5f + .4f * sinf(t * 3)); });
+      CHECK(s.text(s.par("Rec")) == "2 KNOBS", "a second knob: %s", s.text(s.par("Rec")).c_str());
+      s.pick("Clear", "LAST"); s.run(.02); CHECK(s.text(s.par("Rec")) == "1 KNOB" && s.text(s.par("Clear")) == "-", "Clear LAST: %s", s.text(s.par("Rec")).c_str());
+      s.pick("Clear", "ALL"); s.run(.02); CHECK(s.text(s.par("Rec")) == "OFF", "Clear ALL");
+      g_beat = 0; { const auto a = shape(s.run(bar * 2, on, block), bar, bar * .9); CHECK(off(a, std::vector<float>(40, a[0])) < .3f, "still moves after Clear"); }
+      g_play = false;
+    }
+    // NOTE: the note starts the pass, and every note plays it from the top. ONCE holds the end.
+    for (const char *pl : {"NOTE", "ONCE"}) {
+      Synth s; ready(s, pl); s.set("Volume", .7f); s.run(.3); CHECK(s.text(s.par("Rec")) == "ARM", "%s: started before the note", pl);
+      const double t0 = .3; const Buf o = s.run(t0 + bar * 1.1, {{t0, 0x90, 84, 100}, {t0 + bar * .5, 0x90, 84, 100}}, 64, [&](float t) { if (t > t0) s.set("Volume", wave(t - t0)); });
+      CHECK(s.text(s.par("Rec")) == "1 KNOB", "%s: %s", pl, s.text(s.par("Rec")).c_str());
+      s.set("Volume", wave(bar)); 
+      const Buf p = s.run(bar * 3.2, {{.111, 0x90, 84, 100}, {.111 + bar * 1.37, 0x90, 84, 100}}, 64);
+      const float a = off(shape(o, t0 + .05, bar * .4), shape(p, .161, bar * .4)), b = off(shape(o, t0 + .05, bar * .4), shape(p, .161 + bar * 1.37, bar * .4));
+      printf("   %s: replays within %.2f dB from each note\n", pl, std::max(a, b)); CHECK(a < .8f && b < .8f, "%s: %.2f, %.2f dB", pl, a, b);
+      if (pl[0] == 'O') { const auto e = shape(p, .111 + bar * 2.45, bar * .6); CHECK(off(e, std::vector<float>(40, e[0])) < .3f, "ONCE should hold its end"); }
+    }
+    { Synth s; ready(s, "LOOP"); g_play = true; g_beat = 0; s.pick("Preset", s.has("Blend") ? "Classic Rs" : "Rolling Rs"); s.run(.3); CHECK(s.text(s.par("Rec")) == "ARM", "a preset change started the recording");
+      s.pick("Step", "3"); s.run(.05); CHECK(s.text(s.par("Rec")) == "ARM", "drawing started the recording"); g_play = false; }
+    // a recorded filter sweep doesn't click
+    { const float c = click([&](Synth &s) { s.pick("Length", "1 BAR"); s.pick("Rec", "ARM"); s.run(.02); s.run(bar * 1.1, {}, 128, [&](float t) { if (t < bar) s.set("Cutoff", .25f + .12f * sinf(t * (float)(2 * M_PI / bar) * 3)); }); CHECK(s.text(s.par("Rec")) == "1 KNOB", "sweep not recorded"); }, hold);
+      printf("   recorded Cutoff sweep              %6.1f dB above 4 kHz\n", c); CHECK(c < -44.f, "a recorded sweep clicks: %.1f", c); }
+    { Synth s; s.pick("Rec", "ARM"); s.run(.02); const char *ks[] = {"Cutoff", "Reso", "Detune", "Drive", "Volume", "Env Amt"}; s.run(3, {}, 128, [&](float t) { for (int i = 0; i < 6; ++i) s.set(ks[i], .5f + .4f * sinf(t * (i + 2))); });
+      CHECK(s.text(s.par("Rec")) == "6 KNOBS", "six knobs: %s", s.text(s.par("Rec")).c_str());
+      const auto a = std::chrono::steady_clock::now(); const Buf o = s.run(6, hold); const double pc = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() / 6 * 100;
+      CHECK(finite(o) && peak(o) <= .971f, "six knobs: peak %.2f", peak(o)); printf("   CPU with six moves playing: %.2f %%\n", pc); }
+  }
+
   printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

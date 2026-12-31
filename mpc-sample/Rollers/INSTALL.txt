@@ -14,6 +14,7 @@ Hold CHOP and press B1 to switch between the drawn screen and the plain list of 
 
 UPDATE: replace the folder.   REMOVE: delete the folder.
 
-Presets are on page 9 (PRESET, K1). 17 to 24 have LFOs. LFO, DRAW and MATRIX pages follow.
+Presets are on page 11 (PRESET, K1). 17 to 24 have LFOs. LFO, DRAW and MATRIX pages follow.
+To record a knob: page 2, Rec to ARM, then move it. It stops by itself and loops.
 
 Save your project before trying it: a plugin that crashes can take SXL down with it.
