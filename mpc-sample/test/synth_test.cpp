@@ -200,6 +200,22 @@ int main(int argc, char **argv) {
     const Buf o = s.run(2.5, {{0, 0x90, 36, 100}, {.5, 0x90, 60, 100}});
     const double mid = pitchOf(o, .9, 1.1, 200); CHECK(mid > hz(37) && mid < hz(59), "no glide: %.0f Hz halfway", mid); }
 
+  // 1b) The sub and the saws tuned apart (Rollers).
+  { Synth has; if (has.par("Sub Pitch") >= 0) {
+    auto part = [](const char *mode, float blend, std::function<void(Synth &)> f) { Synth s; s.plain(); s.pick("Mode", mode); s.set("Blend", blend); s.set("Detune", 0); s.set("Drift", 0); s.set("Drive", 0); s.set("Cutoff", 1); f(s); return s.run(3, {{0, 0x90, 48, 100}}); };
+    auto at = [](const Buf &o, double want, const char *n) { const double c = cents(pitchOf(o, 1, 3, hz(want)), hz(want)); CHECK(fabs(c) < 3, "%s: %.1f cents out", n, c); };
+    auto apart = [](const Buf &x, const Buf &y) { double d = 0, r = 0; for (size_t i = 0; i < x.size(); ++i) { d += pow(x[i] - y[i], 2); r += pow(x[i], 2); } return 10 * log10(d / r + 1e-20); };
+    auto none = [](Synth &) {};
+    for (const char *m : {"SUB+RS", "HOOVER"}) {
+      at(part(m, 0, [](Synth &s) { s.pick("Sub Pitch", "-12 st"); }), 36, "sub down 12"); at(part(m, 0, [](Synth &s) { s.pick("Sub Pitch", "+7 st"); }), 55, "sub up 7");
+      CHECK(apart(part(m, 0, none), part(m, 0, [](Synth &s) { s.pick("Top Pitch", "+12 st"); s.set("Top Fine", .9f); })) < -180, "%s: the top moves the sub", m);
+      CHECK(apart(part(m, 1, none), part(m, 1, [](Synth &s) { s.pick("Top Pitch", "+12 st"); })) > -6 && apart(part(m, .5f, none), part(m, .5f, [](Synth &s) { s.pick("Sub Pitch", "-12 st"); })) > -6, "%s: does nothing", m);
+      at(part(m, 0, [](Synth &s) { s.pick("Source 1", "LFO 1"); s.pick("Dest 1", "TOP PIT"); s.set("Amount 1", 1); }), 48, "an LFO on the top leaves the sub"); }
+    at(part("REESE", 1, [](Synth &s) { s.pick("Top Pitch", "+12 st"); }), 60, "top up 12"); at(part("REESE", 1, [](Synth &s) { s.pick("Top Pitch", "-5 st"); }), 43, "top down 5"); at(part("REESE", 1, [](Synth &s) { s.pick("Top Fine", "+50 ct"); }), 48.5, "top fine");
+    at(part("SUB", 0, [](Synth &s) { s.pick("Sub Pitch", "-5 st"); }), 43, "SUB mode"); at(part("SUB+RS", 0, [](Synth &s) { s.pick("Sub Pitch", "-12 st"); s.pick("Octave", "+1"); }), 48, "with Octave");
+    { Synth s; s.pick("Sub Pitch", "-12 st"); s.pick("Top Pitch", "+7 st"); s.run(.1); s.set("Preset", .1f); s.run(.1); CHECK(s.text(s.par("Sub Pitch")) == "0 st" && s.text(s.par("Top Pitch")) == "0 st", "a preset leaves the tuning: %s", s.text(s.par("Sub Pitch")).c_str()); }
+    printf("1b) Sub and top tuned apart\n"); } }
+
   // 2) Stuck notes: a storm of notes, then everything let go.
   std::vector<std::string> plays = {"MONO", "LEGATO"};
   { Synth s; s.e->setParameter(s.e, s.par("Play"), 1.f); if (s.text(s.par("Play")) == "POLY") plays.push_back("POLY"); }
@@ -442,6 +458,7 @@ int main(int argc, char **argv) {
     lc("SINE", "VOLUME", 1, "sine on Volume", -44); lc("SQUARE", "VOLUME", 1, "square on Volume (gate)", -40);
     lc("SAW UP", "PITCH", .4f, "saw on Pitch", -40); lc("S+H", "RESO", .5f, "random on Reso", -40);
     lc("SQUARE", "DRIVE", .5f, "square on Drive", -40);
+    { Synth has; if (has.par("Sub Pitch") >= 0) { lc("SQUARE", "SUB PIT", .5f, "square on Sub Pitch", -40); lc("SQUARE", "TOP PIT", .5f, "square on Top Pitch", -40); } }
     // Harder: full depth, resonance, a stepping song position, notes that restart the LFO over a sounding one.
     struct Hard { const char *n, *shape, *run, *rate, *dst; float amt, reso; bool notes; };
     const Hard h[] = {{"no LFO", "SINE", "SYNC", "1/8", "CUTOFF", 0, 0, false}, {"no LFO, notes", "SINE", "SYNC", "1/8", "CUTOFF", 0, 0, true},
@@ -614,6 +631,7 @@ int main(int argc, char **argv) {
       // changed and loaded again; by hand, a click at a time
       s.set("Cutoff", .9f); { const int p = s.par("Load/Save"); s.e->setParameter(s.e, p, .98f); s.run(.03); s.run(.8, {}, 128, [&](float t) { s.e->setParameter(s.e, p, std::max(0.f, .98f - t * 1.3f)); }); s.run(.7); CHECK(s.text(p) == "LOADED", "LOAD says %s", s.text(p).c_str()); s.e->setParameter(s.e, p, .5f); s.run(.02); } CHECK(sound(s) == set1, "LOAD by hand");
       s.pick("Preset", s.has("Blend") ? "Speaker Rip" : "Screamer"); s.run(.05); slot(s, 16); s.pick("Name", "AUTO"); s.press("Load/Save", "SAVE"); CHECK(s.text(s.par("Preset")) == (s.has("Blend") ? "U16 Speaker" : "U16 Screame"), "AUTO name: %s", s.text(s.par("Preset")).c_str());
+      if (s.has("Blend")) { s.pick("Sub Pitch", "-12 st"); s.pick("Top Fine", "+20 ct"); slot(s, 15); s.press("Load/Save", "SAVE"); s.pick("Preset", "Speaker Rip"); s.run(.05); CHECK(s.text(s.par("Sub Pitch")) == "0 st", "a preset clears the tuning"); slot(s, 15); s.press("Load/Save", "LOAD"); CHECK(s.text(s.par("Sub Pitch")) == "-12 st" && s.text(s.par("Top Fine")) == "+20 ct", "my preset lost the tuning: %s", s.text(s.par("Sub Pitch")).c_str()); slot(s, 16); s.press("Load/Save", "LOAD"); }
       usleep(250000); }
     { // after a restart, from the card; and a damaged file is just an empty slot
       const std::string from = argv[1], dir = from.substr(0, from.rfind('/') + 1), to = "/tmp/sxl_restart2";

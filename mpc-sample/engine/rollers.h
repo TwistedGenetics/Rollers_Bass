@@ -6,6 +6,7 @@
 //     has four types, and both work in SUB mode; new BITE, GROWL, SUB LEVEL,
 //     SUB DIRT
 //   - the sub comes out on its own, so the synth's filter never thins it
+//   - the sub and the saws can each be tuned away from the note
 /*
  * Rollers - jungle / drum & bass bass oscillator
  * for the Korg NTS-1 mkII and microKORG 2 (logue SDK)
@@ -263,6 +264,11 @@ class Rollers {
 
   // w0: fundamental in cycles per sample
   void setPitch(float w0) { w0_ = w0; }
+  // The sub and the saws on their own, in semitones from the note (MPC only)
+  void setSplit(float sub, float top) {
+    sub_r_ = sub == 0.f ? 1.f : rmath::pow2(sub * (1.f / 12.f));
+    top_r_ = top == 0.f ? 1.f : rmath::pow2(top * (1.f / 12.f));
+  }
   // Blend modulation, -1..1 (NTS-1 shape LFO)
   void setShapeLfo(float lfo) { lfo_ = lfo; }
   // microKORG 2 virtual patch offsets, roughly -1..1
@@ -368,7 +374,7 @@ class Rollers {
     const bool has_sub = mode != kModeReese;
     const bool has_upper = mode != kModeSub;
     const bool hoover = mode == kModeHoover;
-    const float w0 = clampf(w0_, 0.f, 0.45f);
+    const float w0 = clampf(w0_ * sub_r_, 0.f, 0.45f), w0t = clampf(w0_ * top_r_, 0.f, 0.45f);  // the sub's, the saws'
 
     // ---- Envelopes: pitch drop (whole osc) and hoover attack dip ----
     // Drop time 0..100% -> time constant 5 ms .. ~800 ms
@@ -538,7 +544,7 @@ class Rollers {
       } else {
         drop_env = 0.f;
       }
-      const float w = clampf(w0 * pm, 0.f, 0.45f);
+      const float w = clampf(w0 * pm, 0.f, 0.45f), wt = clampf(w0t * pm, 0.f, 0.45f);
 
       // ---------------- SUB ----------------
       float sub = 0.f, body = 0.f, raw = 0.f;
@@ -575,10 +581,10 @@ class Rollers {
       drv_l += d_l;
       if (!has_upper) up = raw * 0.6f;  // SUB mode: the grit is made from the sub itself
       if (has_upper) {
-        float wu = w;
+        float wu = wt;
         if (hoover) {
           if (hoov_env > 1e-4f) {
-            wu = clampf(w * pow2(hoov_semi * (1.f / 12.f) * hoov_env), 0.f, 0.45f);
+            wu = clampf(wt * pow2(hoov_semi * (1.f / 12.f) * hoov_env), 0.f, 0.45f);
             hoov_env *= hoov_k;
           } else {
             hoov_env = 0.f;
@@ -628,7 +634,7 @@ class Rollers {
       {
         // GROWL: every other cycle ducks, which adds a rough octave below
         // (in tune, unlike an LFO)
-        growl_ph_ += 0.5f * w;
+        growl_ph_ += 0.5f * (has_upper ? wt : w);
         if (growl_ph_ >= 1.f) growl_ph_ -= 1.f;
         if (growl_ > 0.f) {
           const float c = 0.5f + 0.5f * softclip(3.f * sin2pi(growl_ph_));
@@ -801,6 +807,7 @@ class Rollers {
   int shape_, voices_, mode_, want_voices_, want_mode_;
   bool fade_in_;
   float w0_, lfo_;
+  float sub_r_ = 1.f, top_r_ = 1.f;
   float mod_blend_, mod_detune_, mod_drive_, mod_crunch_;
   bool first_block_;
   uint32_t rng_;

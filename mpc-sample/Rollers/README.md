@@ -14,16 +14,17 @@ Install steps: [INSTALL.txt](INSTALL.txt) (also in the zip). The package has the
 | 5 DIRT | Mode | Drive | Crunch |
 | 6 DIRT 2 | Type | Bite | Growl |
 | 7 WEIGHT | Squash | Sub Level | Sub Dirt |
-| 8 FILTER | Reso | Env Amt | Env Vel |
-| 9 FILTER ENV | F Attack | F Decay | F Sustain |
-| 10 FILTER MORE | F Release | Key Track | F Trig |
-| 11 PITCH DROP | Drop | Drop Time | Sub |
-| 12 REESE | Voices | Drift | Filter |
-| 13 AMP | Attack | Decay | Sustain |
-| 14 AMP 2 | Release | Velocity | Volume |
-| 15 PLAY | Glide | Play | Bend |
-| 16 PRESET | Preset | Octave | Fine |
-| 17 MY PRESETS | My Preset | Load/Save | Name |
+| 8 TUNE | Sub Pitch | Top Pitch | Top Fine |
+| 9 FILTER | Reso | Env Amt | Env Vel |
+| 10 FILTER ENV | F Attack | F Decay | F Sustain |
+| 11 FILTER MORE | F Release | Key Track | F Trig |
+| 12 PITCH DROP | Drop | Drop Time | Sub |
+| 13 REESE | Voices | Drift | Filter |
+| 14 AMP | Attack | Decay | Sustain |
+| 15 AMP 2 | Release | Velocity | Volume |
+| 16 PLAY | Glide | Play | Bend |
+| 17 PRESET | Preset | Octave | Fine |
+| 18 MY PRESETS | My Preset | Load/Save | Name |
 
 - **Mode**: SUB, REESE, SUB+RS, HOOVER, as on the synths. In REESE mode **Blend** is the engine's tone control.
 - **Drop** and **Drop Time** are the engine's pitch drop (808 thuds and glides).
@@ -43,13 +44,17 @@ Install steps: [INSTALL.txt](INSTALL.txt) (also in the zip). The package has the
 - Presets 25-32 are built on these.
 - **Projects saved with Rollers v0.1 to v0.3 will sound different.** The NTS-1 and microKORG 2 units are unchanged.
 
+## Tuning the sub and the top apart (new in v0.7.0)
+
+**Sub Pitch** and **Top Pitch** move the sub and the saws up to two octaves from the note, each on its own; **Top Fine** is in cents. They work in SUB+RS and HOOVER. REESE has only the top, SUB only the sub. Octave, Fine, bend, glide and Drop still move both. SUB PIT and TOP PIT are in the MATRIX: send an LFO to TOP PIT and the reese bends while the sub stays put. At 0 nothing changes.
+
 ## Filter envelope
 
 F Attack, F Decay, F Sustain and F Release shape it; **Env Amt** is how far it moves the filter, up or down. **Env Vel** is how much playing harder opens it. **Key Track** makes the filter follow the note. **F Trig**: AS PLAY restarts it with each new note, EVERY also on overlapping LEGATO notes. FILT ENV in the MATRIX sends the same envelope anywhere else.
 
 ## Your own presets
 
-On page 17 pick a slot, U1 to U16, choose a **Name** then turn **Load/Save** right, to SAVE, and leave it there until it says SAVED. The whole sound is kept: every knob, the LFOs, the drawing, the matrix and any recorded moves. AUTO names it after the preset you started from.
+On page 18 pick a slot, U1 to U16, choose a **Name** then turn **Load/Save** right, to SAVE, and leave it there until it says SAVED. The whole sound is kept: every knob, the LFOs, the drawing, the matrix and any recorded moves. AUTO names it after the preset you started from.
 
 Load them on the Preset knob, where they follow the factory ones, or on this page by turning Load/Save left. That also puts back a preset you have changed. An empty slot changes nothing. Each is a file in the plugin's `data` folder on the card, so every project has them.
 
@@ -84,12 +89,12 @@ Slots are files in the plugin's `data` folder on the card, so every project has 
 
 | Page | K1 | K2 | K3 |
 |---|---|---|---|
-| 18 LFO 1, 19 LFO 2 | Shape | Rate | Run |
-| 20 LFO EXTRA | L1 Phase | L2 Phase | Fade In |
-| 21 DRAW | Step | Level | Pen |
-| 22 DRAW SHAPE | Template | Steps | Smooth |
-| 23 DRAW SPEED | D Rate | D Run | D Phase |
-| 24-29 MATRIX 1-6 | Source | Dest | Amount |
+| 19 LFO 1, 20 LFO 2 | Shape | Rate | Run |
+| 21 LFO EXTRA | L1 Phase | L2 Phase | Fade In |
+| 22 DRAW | Step | Level | Pen |
+| 23 DRAW SHAPE | Template | Steps | Smooth |
+| 24 DRAW SPEED | D Rate | D Run | D Phase |
+| 25-30 MATRIX 1-6 | Source | Dest | Amount |
 
 Nothing moves until a MATRIX page has a source, a destination and an amount. Presets 17-24 are set up already.
 
@@ -119,13 +124,13 @@ Save your project first.
 - [ ] **Loads** in SXL's instrument selector.
 - [ ] **Screen**: three big controls a page. Do K1, K2 and K3 move the three shown? Then CHOP + B1 for the plain pages: same three per page?
 - [ ] **Tuning** against a sample you know is in tune.
-- [ ] **Presets**: step through all 32 (page 16, K1). Similar loudness, no clicks between them.
+- [ ] **Presets**: step through all 32 (page 17, K1). Similar loudness, no clicks between them.
 - [ ] **Sub stays clean**: mode SUB+RS, Drive and Crunch at 100: the top gets filthy, the sub doesn't.
 - [ ] **No stuck notes**: play fast overlapping pads, then let go of everything.
 - [ ] **Rough ones**: presets 25-32. Turn Drive, Crunch and Squash end to end: enough at the top, and does the sub hold?
 - [ ] **Filter envelope**: Env Amt up, F Attack up: does each note open slowly?
 - [ ] **LFO**: preset Wobble 1/8, then Slow Sweep with the song playing: in time?
-- [ ] **Drawing**: preset Drawn Growl, page 21: is the drawing shown? Pen DRAW, turn Step: does it paint?
+- [ ] **Drawing**: preset Drawn Growl, page 22: is the drawing shown? Pen DRAW, turn Step: does it paint?
 - [ ] **Own presets**: save one, restart SXL: is it still there, and does it sound the same?
 - [ ] **LISTEN**: record a few takes of Cutoff in a row, SAVE to slot 1, restart SXL: is slot 1 still there?
 - [ ] **Recording**: Length 2 BARS, Rec ARM, song playing, move Cutoff on page 1: does it loop in time? Then save and reload.

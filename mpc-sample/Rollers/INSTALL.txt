@@ -14,7 +14,8 @@ Hold CHOP and press B1 to switch between the drawn screen and the plain list of 
 
 UPDATE: replace the folder, but keep your old "data" folder: your saved presets and shapes are in it.   REMOVE: delete the folder.
 
-Presets are on page 16 (PRESET, K1). 17 to 24 have LFOs, 25 to 32 are the rough ones. Save your own on page 17.
+Presets are on page 17 (PRESET, K1). 17 to 24 have LFOs, 25 to 32 are the rough ones. Save your own on page 18.
+On page 8 (TUNE) the sub and the saws above it each have their own pitch.
 To record a knob: page 2, Rec to ARM, then move it. It stops by itself and loops.
 Rec on LISTEN keeps taking new versions; save the good one on page 4 (SHAPES).
 

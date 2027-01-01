@@ -635,7 +635,7 @@ class SxlSynth : public mpc::Plugin {
   // ---- the user's presets ----
   bool inPreset(int i) const {  // everything but the buttons and what they point at
     const int k = i - moBase();
-    return i != presetParam() && k != kRec && k != kMClear && i < shapeBase();
+    return i != presetParam() && k != kRec && k != kMClear && (i < shapeBase() || i >= myBase() + kNumMyParams);  // the engine may have more after them
   }
   void loadMine(int slot) {
     if (!Shapes::get().copy(slot, mine_)) return;

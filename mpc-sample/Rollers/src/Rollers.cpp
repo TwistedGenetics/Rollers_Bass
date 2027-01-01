@@ -93,6 +93,8 @@ static sxl::ModSpec modOf(int preset) {
 // The filter envelope's own parameters, after everything else.
 constexpr int kFilter = kExtra + kNumExtra;
 constexpr int kShapes = kFilter + 6;  // and the saved shapes'
+constexpr int kTune = kShapes + 6;    // after those and MY PRESETS (v0.7.0)
+enum { tSub, tTop, tFine, kNumTune };
 // The table's EDec column is the filter decay; that slot's knob is Env Vel.
 static std::vector<float> soundOf(int p) {
   std::vector<float> v(kPresets[p].v, kPresets[p].v + kNumSound);
@@ -111,7 +113,7 @@ class RollersSynth : public sxl::SxlSynth {
     i.name = "Rollers";
     i.vendor = "Twisted Genetics";
     i.uniqueId = MPC_FOURCC('T', 'G', 'r', 'l');
-    i.version = 600;
+    i.version = 700;
     i.isInstrument = true;
     i.numInputs = 0;
     i.numOutputs = 2;
@@ -165,7 +167,11 @@ class RollersSynth : public sxl::SxlSynth {
     addFilterParams(filterOf(0));
     addShapeParams();
     addMyParams();
-    if (numParams() != kShapes + kNumShapeParams + kNumMyParams) mpc::log("Rollers: parameter count mismatch");
+    addParam(intParam("subpitch", "Sub Pitch", -24, 24, 0));
+    addParam(intParam("toppitch", "Top Pitch", -24, 24, 0));
+    addParam(floatParam("topfine", "Top Fine", -100, 100, 0, "", 0));
+    static_assert(kNumShapeParams + kNumMyParams == 6, "kTune");
+    if (numParams() != kTune + kNumTune) mpc::log("Rollers: parameter count mismatch");
     for (int k = 0; k < kNumPresets; ++k) {
       std::vector<float> v = soundOf(k);
       v.insert(v.end(), {2.f, (float)k, 0.f, 0.f});
@@ -177,6 +183,7 @@ class RollersSynth : public sxl::SxlSynth {
       const std::vector<float> f = filterOf(k);
       v.insert(v.end(), f.begin(), f.end());
       v.insert(v.end(), {1.f, 1.f, 0.f, 1.f, 1.f, 0.f});  // SHAPES, MY PRESETS
+      v.insert(v.end(), {0.f, 0.f, 0.f});             // TUNE
       addProgram(kPresets[k].name, v);
     }
     osc_.init();
@@ -184,6 +191,7 @@ class RollersSynth : public sxl::SxlSynth {
 
   bool formatValue(int i, float v, std::string &out) override {
     if (i == kPreset) return formatPreset(v, out);
+    if (i >= kTune) { out = sxl::signedText(v, i == kTune + tFine ? " ct" : " st"); return true; }
     if (i >= kShapes + kNumShapeParams) return formatMy(i - kShapes - kNumShapeParams, v, out);
     if (i >= kShapes) return formatShape(i - kShapes, v, out);
     if (i >= kFilter) return formatFilter(i - kFilter, v, out);
@@ -208,12 +216,13 @@ class RollersSynth : public sxl::SxlSynth {
   int factoryPresets() const override { return kNumPresets; }
   int modBase() const override { return kNumParams; }
   int shapeBase() const override { return kShapes; }
-  std::vector<std::string> engineDests() const override { return {"BLEND", "DETUNE", "DRIVE", "CRUNCH", "BITE", "GROWL", "SUB LEV"}; }
+  std::vector<std::string> engineDests() const override { return {"BLEND", "DETUNE", "DRIVE", "CRUNCH", "BITE", "GROWL", "SUB LEV", "SUB PIT", "TOP PIT"}; }
   void loadPreset(int p) override {
     const std::vector<float> v = soundOf(p), f = filterOf(p);
     for (int i = 0; i < kNumSound; ++i) set(i, v[(size_t)i]);
     for (int i = 0; i < kNumFilterParams; ++i) set(kFilter + i, f[(size_t)i]);
     set(kOctave, 0.f);
+    for (int i = 0; i < kNumTune; ++i) set(kTune + i, 0.f);
     for (int i = 0; i < kNumExtra; ++i) set(kExtra + i, kPresets[p].x[i]);
     const std::vector<float> m = modOf(p).values();
     for (int i = 0; i < sxl::kNumModParams; ++i) set(kNumParams + i, m[(size_t)i]);
@@ -246,6 +255,9 @@ class RollersSynth : public sxl::SxlSynth {
     const float *m = v_[v].engine;
     osc_.setMod(m[0], m[1], m[2], m[3]);
     osc_.setPitch(440.f * std::exp2((note - 69.f) * (1.f / 12.f)) * (1.f / sxl::kRate));
+    // From the matrix up to two octaves, fine near 0, like PITCH.
+    osc_.setSplit(std::round(live(kTune + tSub)) + 24.f * m[7] * std::fabs(m[7]),
+                  std::round(live(kTune + tTop)) + live(kTune + tFine) * 0.01f + 24.f * m[8] * std::fabs(m[8]));
     osc_.setGrit(getInt(kExtra + xType), live(kExtra + xBite) * 0.01f + m[4], live(kExtra + xGrowl) * 0.01f + m[5],
                  live(kExtra + xSubLevel) * 0.02f + 2.f * m[6], live(kExtra + xSubDirt) * 0.01f, (uint32_t)n);
     osc_.process(out, clean, (uint32_t)n);  // the sub goes round the filter
