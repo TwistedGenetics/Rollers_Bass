@@ -23,6 +23,7 @@ static int g_fail = 0, g_pass = 0;
 static VstTimeInfo g_time;
 static bool g_play = false;   // the song is running
 static double g_beat = 0;     // where it is
+static double g_tick = 0;  // a host whose song position moves in steps
 static VstIntPtr host(AEffect *, VstInt32 op, VstInt32, VstIntPtr, void *, float) {
   if (op == audioMasterVersion) return 2400;
   if (op == audioMasterGetTime) return (VstIntPtr)&g_time;
@@ -79,7 +80,7 @@ struct Synth {
       const int n = std::min(block, N - p);
       if (knob) knob(p / SR);
       g_time.flags = kVstTempoValid | (g_play ? kVstPpqPosValid | kVstTransportPlaying : 0);
-      g_time.ppqPos = g_beat;
+      g_time.ppqPos = g_tick > 0 ? floor(g_beat / g_tick) * g_tick : g_beat;
       if (g_play) g_beat += n * g_time.tempo / 60.0 / SR;
       for (; k < ev.size() && ev[k].t * SR < p + n; ++k) send(ev[k].a, ev[k].b, ev[k].c, std::max(0, (int)(ev[k].t * SR) - p));
       std::fill(l.begin(), l.end(), 0.f); std::fill(r.begin(), r.end(), 0.f);
@@ -441,6 +442,17 @@ int main(int argc, char **argv) {
     lc("SINE", "VOLUME", 1, "sine on Volume", -44); lc("SQUARE", "VOLUME", 1, "square on Volume (gate)", -40);
     lc("SAW UP", "PITCH", .4f, "saw on Pitch", -40); lc("S+H", "RESO", .5f, "random on Reso", -40);
     lc("SQUARE", "DRIVE", .5f, "square on Drive", -40);
+    // Harder: full depth, resonance, a stepping song position, notes that restart the LFO over a sounding one.
+    struct Hard { const char *n, *shape, *run, *rate, *dst; float amt, reso; bool notes; };
+    const Hard h[] = {{"no LFO", "SINE", "SYNC", "1/8", "CUTOFF", 0, 0, false}, {"no LFO, notes", "SINE", "SYNC", "1/8", "CUTOFF", 0, 0, true},
+      {"sine, full", "SINE", "SYNC", "1/8", "CUTOFF", .6f, 0, false}, {"held open", "SQUARE", "SYNC TRG", "8 BARS", "CUTOFF", .6f, 0, false}, {"held open, Reso 70", "SQUARE", "SYNC TRG", "8 BARS", "CUTOFF", .6f, .7f, false}, {"square, full", "SQUARE", "SYNC", "1/8", "CUTOFF", .6f, 0, false}, {"square, Reso 70", "SQUARE", "SYNC", "1/8", "CUTOFF", .6f, .7f, false},
+      {"saw, Reso 50", "SAW DOWN", "SYNC", "1/8", "CUTOFF", .6f, .5f, false}, {"saw restarted by notes", "SAW DOWN", "SYNC TRG", "1/4", "CUTOFF", .6f, 0, true}, {"gate restarted by notes", "SAW DOWN", "SYNC TRG", "1/4", "VOLUME", 1, 0, true},
+      {"square on Pitch", "SQUARE", "SYNC", "1/8", "PITCH", .5f, 0, false}, {"square on Volume", "SQUARE", "SYNC", "1/8", "VOLUME", 1, 0, false}};
+    for (auto &x : h) { std::vector<Ev> ev; for (int i = 0; i < (x.notes ? 30 : 1); ++i) { if (x.notes) ev.push_back({i * .15 + .1, 0x90, 30 + i % 3, 100}); else ev.push_back({0, 0x90, 30, 100}); if (x.notes) ev.push_back({i * .15 + .17, 0x80, 30 + i % 3, 0}); }
+      std::stable_sort(ev.begin(), ev.end(), [](const Ev &a, const Ev &b) { return a.t < b.t; });
+      g_play = true; g_beat = 0; g_tick = 1 / 96.;
+      const float c = click([&](Synth &s) { s.pick("L1 Shape", x.shape); s.pick("L1 Run", x.run); s.pick("L1 Rate", x.rate); s.pick("Source 1", "LFO 1"); s.pick("Dest 1", x.dst); s.set("Amount 1", .5f + x.amt / 2); s.set("Reso", x.reso); }, ev);
+      g_play = false; g_tick = 0; printf("   %-34s %6.1f dB above 4 kHz\n", x.n, c); if (x.n[0] != 'h') CHECK(c < -48, "%s clicks: %.1f", x.n, c); }  // held open: how bright the tone is without any edge
   }
 
   // 10) Recording knob moves. The level of a held tone shows what Volume does.

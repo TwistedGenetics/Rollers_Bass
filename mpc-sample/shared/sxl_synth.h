@@ -80,6 +80,7 @@ struct Voice {
   bool fresh = false;      // its first chunk is still to come
   float random = 0.f;      // new for every note
   float volMod = 1.f;      // as it was at the end of the last chunk
+  float engine1[kMaxEngineDest] = {}, round1[4] = {}, round2[4] = {};
   float engine[kMaxEngineDest] = {};  // smoothed offsets for the engine's own destinations
 };
 
@@ -111,7 +112,7 @@ class SxlSynth : public mpc::Plugin {
     volNow_ = c_.volume;
     engineReset();
     for (Lfo *l : {&l1_, &l2_, &draw_}) { l->pos = 0.0; l->seed = 1u; l->out = 0.f; }
-    snapLfos_ = true;
+    wasSong_ = false;
     wheel_ = pressure_ = 0.f;
     syncDrawing();  // the project's own steps, not the template's
   }
@@ -735,6 +736,11 @@ class SxlSynth : public mpc::Plugin {
   }
 
   void moveLfos(int n, double songBeats) {
+    // Our own beat clock, drawn to the song's: a song position that moves in steps doesn't shake the LFOs.
+    beat_ += n * bpm_ / 60.0 / kRate;
+    const double off = songBeats - beat_;
+    if (songBeats < 0.0) wasSong_ = false;
+    else { beat_ = !wasSong_ || std::fabs(off) > 0.1 ? songBeats : beat_ + off * 0.01; wasSong_ = true; songBeats = beat_; }
     float r1 = 1.f, r2 = 1.f, rd = 1.f;
     if (any_)
       for (const Slot &s : slot_) {
@@ -742,10 +748,9 @@ class SxlSynth : public mpc::Plugin {
         const float f = std::exp2(3.f * s.amt * source(s.src, v_[0]));  // up to 3 octaves
         (s.dst == kDstL1Rate ? r1 : (s.dst == kDstL2Rate ? r2 : rd)) *= f;
       }
-    l1_.advance(n, kRate, bpm_, songBeats, r1, snapLfos_);
-    l2_.advance(n, kRate, bpm_, songBeats, r2, snapLfos_);
-    draw_.advance(n, kRate, bpm_, songBeats, rd, snapLfos_);
-    snapLfos_ = false;
+    l1_.advance(n, kRate, bpm_, songBeats, r1, true);
+    l2_.advance(n, kRate, bpm_, songBeats, r2, true);
+    draw_.advance(n, kRate, bpm_, songBeats, rd, true);
     fade_ = fadeMs_ < 1.f ? 1.f : std::min(1.f, fade_ + (float)n / (fadeMs_ * 0.001f * kRate));
   }
 
@@ -786,7 +791,11 @@ class SxlSynth : public mpc::Plugin {
         }
       }
     const float k = fresh ? 1.f : 1.f - std::exp(-(float)n / (0.002f * kRate));
-    for (int i = 0; i < kMaxEngineDest; ++i) v.engine[i] += (eng[i] - v.engine[i]) * k;
+    for (int i = 0; i < kMaxEngineDest; ++i) { v.engine1[i] += (eng[i] - v.engine1[i]) * k; v.engine[i] += (v.engine1[i] - v.engine[i]) * k; }
+    // Each note rounds it for itself, twice over, just under 2 ms: sharp LFO edges and restarts don't click, and a new note starts right on the shape.
+    const float e = fresh ? 1.f : 1.f - std::exp(-(float)n / (0.0018f * kRate));
+    float *to[4] = {&o.cutoff, &o.reso, &o.pitch, &o.volume};
+    for (int i = 0; i < 4; ++i) { v.round1[i] += (*to[i] - v.round1[i]) * e; v.round2[i] += (v.round1[i] - v.round2[i]) * e; *to[i] = v.round2[i]; }
     return o;
   }
 
@@ -814,9 +823,7 @@ class SxlSynth : public mpc::Plugin {
     v.amp.noteOn();
     v.random = noise(++noteCount_, 99u);
     v.fresh = fresh;
-    bool restarted = false;
-    for (Lfo *l : {&l1_, &l2_, &draw_}) if (perNote(l->run)) { l->restart(); restarted = true; }
-    if (restarted && fresh && activeVoices() <= 1) snapLfos_ = true;  // nothing else sounds: start right on the shape
+    for (Lfo *l : {&l1_, &l2_, &draw_}) if (perNote(l->run)) l->restart();
     fade_ = 0.f;
     const bool idle = !mo_.recording || (rec_ == kRecListen && !mo_.takingAny());
     if (idle) mo_.noteBeats = 0.0;  // a pass isn't cut short by the next note
@@ -974,7 +981,8 @@ class SxlSynth : public mpc::Plugin {
   Lfo l1_, l2_, draw_;
   float steps_[kSteps] = {};
   float wheel_ = 0.f, pressure_ = 0.f, fade_ = 1.f, fadeMs_ = 0.f, level_ = 0.f;
-  bool any_ = false, snapLfos_ = true, redraw_ = false;
+  double beat_ = 0.0;
+  bool any_ = false, wasSong_ = false, redraw_ = false;
   int numDest_ = 0, template_ = 0, length_ = 16, step_ = 1, beats_ = -1, sinceDraw_ = 0;
   Motion mo_;
   Motion::Lane loaded_[Motion::kLanes];
