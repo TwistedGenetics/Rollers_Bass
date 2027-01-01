@@ -1,0 +1,25 @@
+{
+  "name": "Warp",
+  "manufacturer": "Twisted Genetics",
+  "version": "0.1.0",
+  "format": "vst2",
+  "kind": "effect",
+  "uid": "TGwp",
+  "numInputs": 2,
+  "numOutputs": 2,
+  "category": "Effect",
+  "shortName": "Warp",
+  "knobs": [
+    { "parameter": 0, "label": "Morph" },
+    { "parameter": 1, "label": "Freq" },
+    { "parameter": 2, "label": "Warp" }
+  ],
+  "shiftKnobs": [
+    { "parameter": 3, "label": "Shape" },
+    { "parameter": 4, "label": "Motion" },
+    { "parameter": 5, "label": "Drive" }
+  ],
+  "file32": "VST/warp-arm32.so",
+  "file64": "VST/warp-arm64.so",
+  "description": "A morphing filter for basslines: six peaks and notches moving at once, sub left alone."
+}

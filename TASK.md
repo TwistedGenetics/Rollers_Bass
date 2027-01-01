@@ -12,4 +12,6 @@ TASK: Port Rollers to my Akai MPC Sample as a synth plugin for MPC SXL.
 - Check: no clicks, no stuck notes, correct tuning, safe output level, CPU use.
 - Build on GitHub-hosted runners. I don't install compilers on my MacBook.
 
-Show me a short plan and the control pages first, and wait for my approval. Then build it and give me a test release with SD card install steps and a short test checklist. Don't claim it works on hardware until I've tested it.
+UPDATE 2026-12-31: plan and pages approved; use the band-limited saws (bandlimited-osc) for the MPC version only.
+
+Build it and give me a test release with SD card install steps and a short test checklist. Don't claim it works on hardware until I've tested it.
