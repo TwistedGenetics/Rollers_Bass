@@ -216,6 +216,34 @@ int main(int argc, char **argv) {
     { Synth s; s.pick("Sub Pitch", "-12 st"); s.pick("Top Pitch", "+7 st"); s.run(.1); s.set("Preset", .1f); s.run(.1); CHECK(s.text(s.par("Sub Pitch")) == "0 st" && s.text(s.par("Top Pitch")) == "0 st", "a preset leaves the tuning: %s", s.text(s.par("Sub Pitch")).c_str()); }
     printf("1b) Sub and top tuned apart\n"); } }
 
+  // 1c) The warp and the width, on the top only (Rollers).
+  { Synth has; if (has.par("Warp") >= 0) {
+    auto play = [](const char *mode, float blend, std::function<void(Synth &)> f) { Synth s; s.plain(); s.pick("Mode", mode); s.set("Blend", blend); s.set("Detune", .3f); s.set("Cutoff", .8f); s.set("Volume", .35f); f(s); return s.run(2.5, {{0, 0x90, 36, 100}, {2, 0x80, 36, 0}}); };
+    auto apart = [](const Buf &x, const Buf &y) { double d = 0, r = 0; for (size_t i = 0; i < x.size(); ++i) { d += pow(x[i] - y[i], 2); r += pow(x[i], 2); } return 10 * log10(d / r + 1e-20); };
+    auto mix = [](const Buf &o, float right) { Buf m(o.size()); for (size_t i = 0; i < o.size(); i += 2) m[i] = m[i + 1] = .5f * (o[i] + right * o[i + 1]); return m; };
+    auto lows = [](const Buf &o) { Buf q = o; float z[4] = {}; for (size_t i = 0; i < q.size(); i += 2) { float x = q[i]; for (float &a : z) { a += .0114f * (x - a); x = a; } q[i] = q[i + 1] = x; } return rmsDb(q, .5f, 1.9f); };
+    auto none = [](Synth &) {};
+    const Buf plain = play("SUB+RS", .6f, none);
+    CHECK(apart(plain, play("SUB+RS", .6f, [](Synth &s) { s.pick("Shape", "RIP"); s.set("Morph", .9f); s.set("W Freq", .8f); s.set("W Drive", 1); })) < -180, "Warp at 0 is not off");
+    for (const char *m : {"SUB+RS", "HOOVER", "SUB"}) for (const char *k : {"Warp", "Width"})
+      CHECK(apart(play(m, 0, none), play(m, 0, [&](Synth &s) { s.set(k, 1); s.set("Morph", .7f); })) < -100, "%s: %s reaches the sub", m, k);
+    printf("1c) Warp: change and level against the plain sound (dB)\n");
+    for (const char *sh : {"TALK", "ACID", "RIP", "COMB", "PHASE", "METAL", "MELT", "TWIST"}) for (float mo : {0.f, .5f, 1.f}) {
+      const Buf o = play("SUB+RS", 1, [&](Synth &s) { s.set("Warp", .75f); s.pick("Shape", sh); s.set("Morph", mo); }), ref = play("SUB+RS", 1, none);
+      const float lv = rmsDb(o, .5f, 1.9f) - rmsDb(ref, .5f, 1.9f); if (mo == .5f) printf("   %-6s %6.1f %6.1f\n", sh, apart(ref, o), lv);
+      CHECK(apart(ref, o) > -12 && fabsf(lv) < 5 && finite(o) && peak(o) <= .971f, "%s at %.1f: change %.1f, level %.1f", sh, mo, apart(ref, o), lv); }
+    for (const char *m : {"SUB+RS", "HOOVER", "REESE"}) for (float w : {0.f, .75f}) {
+      auto f = [&](float wide) { return play(m, .7f, [&](Synth &s) { s.set("Warp", w); s.set("Width", wide); }); };
+      const Buf a = f(0), b = f(1), mid = mix(b, 1), side = mix(b, -1);
+      const float sd = rmsDb(side, .5f, 1.9f) - rmsDb(mid, .5f, 1.9f), lo = lows(side) - lows(mid);
+      printf("   %-6s warp %2.0f: side %5.1f dB, side below 80 Hz %5.1f dB, mono sum off by %.0f dB\n", m, w * 100, sd, lo, apart(a, mid));
+      CHECK(sd > -14 && sd < 0, "%s: width %.1f dB", m, sd); CHECK(lo < -20, "%s: the lows are spread: %.1f dB", m, lo); CHECK(apart(a, mid) < -90, "%s: mono sum changes: %.0f dB", m, apart(a, mid)); CHECK(peak(b, 2.45f) == 0.f || peak(b, 2.45f) < .001f, "%s: the width rings on", m); }
+    { // loud and squashed: still inside the limiter, and still mono-safe
+      auto f = [&](float wide) { Synth s; s.run(.02); s.set("Squash", 1); s.set("Width", wide); s.set("Volume", 1); return s.run(2, {{0, 0x90, 33, 127}}); };
+      const Buf a = f(0), b = f(1); printf("   loud, squashed: peak %.2f, side %.1f dB, mono sum off by %.0f dB\n", peak(b), rmsDb(mix(b, -1), .5f, 1.9f) - rmsDb(a, .5f, 1.9f), apart(a, mix(b, 1))); CHECK(peak(b) <= .971f && apart(a, mix(b, 1)) < -60, "loud: peak %.2f, mono sum %.0f dB", peak(b), apart(a, mix(b, 1))); }
+    { Synth s; s.set("Warp", 1); s.set("Width", 1); s.set("Morph", 1); s.run(.1); s.set("Preset", .1f); s.run(.1); CHECK(s.text(s.par("Warp")) == "0%" && s.text(s.par("Width")) == "0%" && s.text(s.par("Morph")) == "30%", "a preset leaves the warp"); }
+  } }
+
   // 2) Stuck notes: a storm of notes, then everything let go.
   std::vector<std::string> plays = {"MONO", "LEGATO"};
   { Synth s; s.e->setParameter(s.e, s.par("Play"), 1.f); if (s.text(s.par("Play")) == "POLY") plays.push_back("POLY"); }
@@ -310,7 +338,7 @@ int main(int argc, char **argv) {
     lev.push_back(l);
     printf("   %-12s %7.1f %7.1f\n", names[p].c_str(), l, db(peak(o)));
     CHECK(finite(o) && peak(o) <= .971f, "%s peak %.3f", names[p].c_str(), peak(o));
-    bool mono = true; for (size_t i = 0; i < o.size(); i += 2) mono = mono && o[i] == o[i + 1];
+    bool mono = true; if (s.text(s.par("Width")) == "0%" || s.par("Width") < 0) for (size_t i = 0; i < o.size(); i += 2) mono = mono && o[i] == o[i + 1];
     CHECK(mono, "%s: left and right differ", names[p].c_str());
     CHECK(fabsf(dcOf(o, 0, 5.5f)) < .01f, "%s DC %.4f", names[p].c_str(), dcOf(o, 0, 5.5f));
     if (!outDir.empty()) { char b[8]; snprintf(b, 8, "%02d ", (int)p + 1); writeWav(outDir + "/" + b + names[p] + ".wav", o); }
@@ -346,7 +374,7 @@ int main(int argc, char **argv) {
 
   // 8) CPU, worst preset with the most voices it can have.
   { double w = 0; std::string who;
-    for (size_t p = 0; p < names.size(); ++p) { Synth s; s.e->setParameter(s.e, s.par("Preset"), (float)p / (names.size() + 15)); s.run(.05); if (plays.size() > 2) s.pick("Play", "POLY"); s.set("Drive", 1); s.set("Crunch", 1);
+    for (size_t p = 0; p < names.size(); ++p) { Synth s; s.e->setParameter(s.e, s.par("Preset"), (float)p / (names.size() + 15)); s.run(.05); if (plays.size() > 2) s.pick("Play", "POLY"); s.set("Drive", 1); s.set("Crunch", 1); s.set("Warp", 1); s.set("Width", 1);
       const auto a = std::chrono::steady_clock::now(); s.run(6, {{0, 0x90, 36, 100}, {0, 0x90, 43, 100}, {0, 0x90, 48, 100}, {0, 0x90, 55, 100}});
       const double pc = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() / 6 * 100; if (pc > w) { w = pc; who = names[p]; } }
     printf("\n8) CPU: worst %.2f %% of real time on this machine (%s)\n", w, who.c_str()); }
@@ -435,7 +463,7 @@ int main(int argc, char **argv) {
     // Every source reaches the sound, and every destination.
     auto diff = [&](const char *src, const char *dst, float amt) {
       Buf o[2];
-      for (int k = 0; k < 2; ++k) { Synth s; s.pick("Preset", s.has("Blend") ? "Classic Rs" : "Rolling Rs"); s.run(.02); s.pick("Env Amt", "0%"); s.set("Velocity", 0); s.set("Cutoff", .5f); s.set("Reso", .3f); s.pick("Template", "GROWL"); s.pick("L1 Run", "TRIG"); s.pick("L2 Run", "TRIG"); s.set("L1 Rate", .6f); s.set("L2 Rate", .7f);
+      for (int k = 0; k < 2; ++k) { Synth s; s.pick("Preset", s.has("Blend") ? "Classic Rs" : "Rolling Rs"); s.run(.02); s.pick("Env Amt", "0%"); s.set("Velocity", 0); s.set("Cutoff", .5f); s.set("Reso", .3f); s.pick("Template", "GROWL"); s.pick("L1 Run", "TRIG"); s.pick("L2 Run", "TRIG"); s.set("L1 Rate", .6f); s.set("L2 Rate", .7f); s.set("Warp", dst[0] == 'M' || dst[0] == 'W' ? .7f : 0);
         if (std::string(dst).find("RATE") != std::string::npos) { s.pick("Source 2", dst[0] == 'D' ? "DRAWN" : (dst[1] == '1' ? "LFO 1" : "LFO 2")); s.pick("Dest 2", "CUTOFF"); s.set("Amount 2", .8f); s.pick("D Run", "TRIG"); }
         s.pick("Source 1", src); s.pick("Dest 1", dst); s.set("Amount 1", k ? amt : .5f); s.run(.05);
         o[k] = s.run(1.2, {{0, 0xB0, 1, 90}, {0, 0xD0, 90, 0}, {.05, 0x90, 43, 60}}); }
@@ -459,6 +487,14 @@ int main(int argc, char **argv) {
     lc("SAW UP", "PITCH", .4f, "saw on Pitch", -40); lc("S+H", "RESO", .5f, "random on Reso", -40);
     lc("SQUARE", "DRIVE", .5f, "square on Drive", -40);
     { Synth has; if (has.par("Sub Pitch") >= 0) { lc("SQUARE", "SUB PIT", .5f, "square on Sub Pitch", -40); lc("SQUARE", "TOP PIT", .5f, "square on Top Pitch", -40); } }
+    { Synth has; if (has.par("Warp") >= 0) {
+      auto wc = [&](const char *what, std::function<void(Synth &)> f, std::function<void(Synth &, float)> mv) { const float c = click([&](Synth &s) { s.pick("Mode", "REESE"); s.set("W Drive", 0); s.set("Warp", .75f); f(s); }, line, mv); printf("   %-34s %6.1f dB above 4 kHz\n", what, c); CHECK(c < -40, "%s clicks: %.1f", what, c); };
+      auto on = [](const char *d) { return [d](Synth &s) { s.pick("L1 Shape", "SQUARE"); s.pick("L1 Run", "FREE"); s.pick("L1 Rate", "2.0 Hz"); s.pick("Source 1", "LFO 1"); s.pick("Dest 1", d); s.set("Amount 1", .9f); }; };
+      auto nf = [](Synth &) {}; auto nm = [](Synth &, float) {};
+      wc("Warp, held", nf, nm); wc("square on Morph", on("MORPH"), nm); wc("square on Warp Freq", on("W FREQ"), nm); wc("square on Width", on("WIDTH"), nm);
+      wc("Warp on and off", nf, [](Synth &s, float t) { s.set("Warp", fmodf(t, .4f) < .2f ? .75f : 0); });
+      wc("changing Shape", nf, [](Synth &s, float t) { s.set("Shape", floorf(fmodf(t * 5, 8)) / 7); });
+      wc("turning Morph", nf, [](Synth &s, float t) { s.set("Morph", fabsf(fmodf(t, 2) - 1)); }); } }
     // Harder: full depth, resonance, a stepping song position, notes that restart the LFO over a sounding one.
     struct Hard { const char *n, *shape, *run, *rate, *dst; float amt, reso; bool notes; };
     const Hard h[] = {{"no LFO", "SINE", "SYNC", "1/8", "CUTOFF", 0, 0, false}, {"no LFO, notes", "SINE", "SYNC", "1/8", "CUTOFF", 0, 0, true},

@@ -12,6 +12,7 @@
 
 struct Squash {
   float amount = 0.f;
+  float gritGain() const { return high_.gain; }
 
   // x: the grit, and the result. sub: the clean low end.
   void process(float *x, const float *sub, int n, float want) {

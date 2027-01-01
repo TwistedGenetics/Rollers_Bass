@@ -165,8 +165,7 @@ class SxlSynth : public mpc::Plugin {
       mo_.move(n, kRate, bpm_, song);
       if (moving && (since += n) >= 64) { since = 0; readMod(ctx.transport); readKnobs(); }  // recorded moves: every 1.5 ms
       moveLfos(n, song);
-      renderChunk(ctx.outputs[0] + pos, n);
-      std::memcpy(ctx.outputs[1] + pos, ctx.outputs[0] + pos, sizeof(float) * (size_t)n);  // mono
+      renderChunk(ctx.outputs[0] + pos, ctx.outputs[1] + pos, n);
       pos += n;
     }
     if (mo_.recording && mo_.take(ctx.numFrames * bpm_ / 60.0 / kRate, [this](int k) { return getNormalised(k); })) {
@@ -213,6 +212,8 @@ class SxlSynth : public mpc::Plugin {
   // What the whole sound goes through before Volume. Just a sum, unless the synth says otherwise.
   // low: the parts that went round the filter. Puts the sum in out.
   virtual void bus(float *out, const float *low, int n) { for (int i = 0; i < n; ++i) out[i] += low[i]; }
+  // Stereo: what to add on the left and take from the right, after bus(). false: mono.
+  virtual bool sides(float *, int) { return false; }
 
   // ---- modulation ----
   // Where its parameters start, and the engine's own destinations: names (8
@@ -907,7 +908,7 @@ class SxlSynth : public mpc::Plugin {
 
   static float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
 
-  void renderChunk(float *out, int n) {
+  void renderChunk(float *out, float *right, int n) {
     float low[kChunk] = {};
     for (int i = 0; i < n; ++i) out[i] = 0.f;
     const float k = 1.f - std::exp(-(float)n / (0.006f * kRate));  // 6 ms smoothing
@@ -964,10 +965,19 @@ class SxlSynth : public mpc::Plugin {
       v.volMod = mod.volume;
     }
     bus(out, low, n);
+    float side[kChunk];
+    const bool wide = sides(side, n);
     const float dv = (volNow_ - vol0) / (float)n;
     for (int i = 0; i < n; ++i) out[i] *= vol0 + dv * (float)(i + 1);
-    for (int i = 0; i < n; ++i) out[i] = std::fabs(out[i]) < 1e-15f ? 0.f : limit(out[i]);  // no denormals
+    for (int i = 0; i < n; ++i) out[i] = tidy(out[i]);
+    if (!wide) { std::memcpy(right, out, sizeof(float) * (size_t)n); return; }
+    for (int i = 0; i < n; ++i) {  // the sides get the room the middle leaves, so mono stays the same however loud it is
+      const float room = std::max(1e-4f, 0.97f - std::fabs(out[i])), s = room * std::tanh(side[i] * (vol0 + dv * (float)(i + 1)) / room);
+      right[i] = out[i] - s;
+      out[i] += s;
+    }
   }
+  static float tidy(float x) { return std::fabs(x) < 1e-15f ? 0.f : limit(x); }  // no denormals
 
   Common c_;
   NoteStack stack_;

@@ -12,6 +12,7 @@
 #include "../../shared/sxl_synth.h"
 #include "../../engine/rollers.h"
 #include "squash.h"
+#include "warp.h"
 
 using namespace mpc;
 
@@ -95,6 +96,9 @@ constexpr int kFilter = kExtra + kNumExtra;
 constexpr int kShapes = kFilter + 6;  // and the saved shapes'
 constexpr int kTune = kShapes + 6;    // after those and MY PRESETS (v0.7.0)
 enum { tSub, tTop, tFine, kNumTune };
+constexpr int kWarp = kTune + kNumTune;  // v0.8.0
+enum { wAmount, wShape, wMorph, wFreq, wDrive, wWidth, kNumWarp };
+constexpr float kWarpDefault[kNumWarp] = {0.f, 0.f, 30.f, 0.f, 25.f, 0.f};
 // The table's EDec column is the filter decay; that slot's knob is Env Vel.
 static std::vector<float> soundOf(int p) {
   std::vector<float> v(kPresets[p].v, kPresets[p].v + kNumSound);
@@ -113,7 +117,7 @@ class RollersSynth : public sxl::SxlSynth {
     i.name = "Rollers";
     i.vendor = "Twisted Genetics";
     i.uniqueId = MPC_FOURCC('T', 'G', 'r', 'l');
-    i.version = 700;
+    i.version = 800;
     i.isInstrument = true;
     i.numInputs = 0;
     i.numOutputs = 2;
@@ -171,7 +175,15 @@ class RollersSynth : public sxl::SxlSynth {
     addParam(intParam("toppitch", "Top Pitch", -24, 24, 0));
     addParam(floatParam("topfine", "Top Fine", -100, 100, 0, "", 0));
     static_assert(kNumShapeParams + kNumMyParams == 6, "kTune");
-    if (numParams() != kTune + kNumTune) mpc::log("Rollers: parameter count mismatch");
+    std::vector<std::string> shapes;
+    for (const warp::Shape &s : warp::kShapes) shapes.push_back(s.name);
+    addParam(floatParam("warp", "Warp", 0, 100, 0, "", 0));
+    addParam(choiceParam("warpshape", "Shape", shapes, 0));
+    addParam(floatParam("morph", "Morph", 0, 100, 30, "", 0));
+    addParam(floatParam("warpfreq", "W Freq", -24, 24, 0, "", 0));
+    addParam(floatParam("warpdrive", "W Drive", 0, 100, 25, "", 0));
+    addParam(floatParam("width", "Width", 0, 100, 0, "", 0));
+    if (numParams() != kWarp + kNumWarp) mpc::log("Rollers: parameter count mismatch");
     for (int k = 0; k < kNumPresets; ++k) {
       std::vector<float> v = soundOf(k);
       v.insert(v.end(), {2.f, (float)k, 0.f, 0.f});
@@ -184,6 +196,7 @@ class RollersSynth : public sxl::SxlSynth {
       v.insert(v.end(), f.begin(), f.end());
       v.insert(v.end(), {1.f, 1.f, 0.f, 1.f, 1.f, 0.f});  // SHAPES, MY PRESETS
       v.insert(v.end(), {0.f, 0.f, 0.f});             // TUNE
+      v.insert(v.end(), kWarpDefault, kWarpDefault + kNumWarp);
       addProgram(kPresets[k].name, v);
     }
     osc_.init();
@@ -191,6 +204,8 @@ class RollersSynth : public sxl::SxlSynth {
 
   bool formatValue(int i, float v, std::string &out) override {
     if (i == kPreset) return formatPreset(v, out);
+    if (i == kWarp + wShape) return false;
+    if (i >= kWarp) { out = i == kWarp + wFreq ? sxl::signedText(v, " st") : sxl::pct(v); return true; }
     if (i >= kTune) { out = sxl::signedText(v, i == kTune + tFine ? " ct" : " st"); return true; }
     if (i >= kShapes + kNumShapeParams) return formatMy(i - kShapes - kNumShapeParams, v, out);
     if (i >= kShapes) return formatShape(i - kShapes, v, out);
@@ -216,13 +231,14 @@ class RollersSynth : public sxl::SxlSynth {
   int factoryPresets() const override { return kNumPresets; }
   int modBase() const override { return kNumParams; }
   int shapeBase() const override { return kShapes; }
-  std::vector<std::string> engineDests() const override { return {"BLEND", "DETUNE", "DRIVE", "CRUNCH", "BITE", "GROWL", "SUB LEV", "SUB PIT", "TOP PIT"}; }
+  std::vector<std::string> engineDests() const override { return {"BLEND", "DETUNE", "DRIVE", "CRUNCH", "BITE", "GROWL", "SUB LEV", "SUB PIT", "TOP PIT", "MORPH", "W FREQ", "WIDTH"}; }
   void loadPreset(int p) override {
     const std::vector<float> v = soundOf(p), f = filterOf(p);
     for (int i = 0; i < kNumSound; ++i) set(i, v[(size_t)i]);
     for (int i = 0; i < kNumFilterParams; ++i) set(kFilter + i, f[(size_t)i]);
     set(kOctave, 0.f);
     for (int i = 0; i < kNumTune; ++i) set(kTune + i, 0.f);
+    for (int i = 0; i < kNumWarp; ++i) set(kWarp + i, kWarpDefault[i]);
     for (int i = 0; i < kNumExtra; ++i) set(kExtra + i, kPresets[p].x[i]);
     const std::vector<float> m = modOf(p).values();
     for (int i = 0; i < sxl::kNumModParams; ++i) set(kNumParams + i, m[(size_t)i]);
@@ -248,11 +264,21 @@ class RollersSynth : public sxl::SxlSynth {
     osc_.setParam(Rollers::kCrunch, (int)std::lround(live(kCrunch)));
     osc_.setParam(Rollers::kMode, getInt(kMode));
   }
-  void engineReset() override { osc_ = Rollers(); osc_.init(); readEngineParams(); squash_ = Squash(); squash_.amount = live(kExtra + xSquash) * 0.01f; }
-  void bus(float *out, const float *low, int n) override { squash_.process(out, low, n, live(kExtra + xSquash) * 0.01f); }
+  void engineReset() override { osc_ = Rollers(); osc_.init(); readEngineParams(); squash_ = Squash(); squash_.amount = live(kExtra + xSquash) * 0.01f; warp_ = warp::Warp(); wide_ = warp::Wide(); }
+  void bus(float *out, const float *low, int n) override {
+    using warp::clampf;
+    warp_.process(out, n, live(kWarp + wAmount) * 0.01f, getInt(kWarp + wShape), clampf(live(kWarp + wMorph) * 0.01f + mod_[0], 0.f, 1.f),
+                  live(kWarp + wFreq) * (1.f / 12.f) + 2.f * mod_[1], live(kWarp + wDrive) * 0.01f);
+    std::copy(out, out + n, top_);
+    squash_.process(out, low, n, live(kExtra + xSquash) * 0.01f);
+  }
+  bool sides(float *side, int n) override {
+    return wide_.process(side, top_, n, squash_.gritGain(), warp::clampf(live(kWarp + wWidth) * 0.01f + mod_[2], 0.f, 1.f));
+  }
   void engineTrigger(int, bool) override { osc_.noteOn(); }
   void engineRender(int v, float note, float *out, float *clean, int n) override {
     const float *m = v_[v].engine;
+    std::copy(m + 9, m + 12, mod_);  // for the warp and the width, which come after the voice
     osc_.setMod(m[0], m[1], m[2], m[3]);
     osc_.setPitch(440.f * std::exp2((note - 69.f) * (1.f / 12.f)) * (1.f / sxl::kRate));
     // From the matrix up to two octaves, fine near 0, like PITCH.
@@ -266,6 +292,9 @@ class RollersSynth : public sxl::SxlSynth {
  private:
   Rollers osc_;
   Squash squash_;
+  warp::Warp warp_;
+  warp::Wide wide_;
+  float mod_[3] = {}, top_[sxl::kChunk] = {};
 };
 
 MPC_PLUGIN_ENTRY(RollersSynth)

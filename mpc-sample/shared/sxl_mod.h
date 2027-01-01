@@ -136,7 +136,7 @@ inline bool oneSided(int s) { return s == kSrcFiltEnv || s == kSrcAmpEnv || s ==
 
 // Destinations every synth has; its engine's own follow from kDstEngine.
 enum Dest { kDstOff = 0, kDstCutoff, kDstReso, kDstPitch, kDstVolume, kDstL1Rate, kDstL2Rate, kDstDrawRate, kDstEngine };
-constexpr int kMaxEngineDest = 10;
+constexpr int kMaxEngineDest = 12;
 constexpr int kSlots = 6;
 
 // Parameters, from the synth's modBase() on: 12 pages of 3, then the 32 steps.

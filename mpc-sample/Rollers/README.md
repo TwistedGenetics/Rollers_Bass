@@ -15,22 +15,24 @@ Install steps: [INSTALL.txt](INSTALL.txt) (also in the zip). The package has the
 | 6 DIRT 2 | Type | Bite | Growl |
 | 7 WEIGHT | Squash | Sub Level | Sub Dirt |
 | 8 TUNE | Sub Pitch | Top Pitch | Top Fine |
-| 9 FILTER | Reso | Env Amt | Env Vel |
-| 10 FILTER ENV | F Attack | F Decay | F Sustain |
-| 11 FILTER MORE | F Release | Key Track | F Trig |
-| 12 PITCH DROP | Drop | Drop Time | Sub |
-| 13 REESE | Voices | Drift | Filter |
-| 14 AMP | Attack | Decay | Sustain |
-| 15 AMP 2 | Release | Velocity | Volume |
-| 16 PLAY | Glide | Play | Bend |
-| 17 PRESET | Preset | Octave | Fine |
-| 18 MY PRESETS | My Preset | Load/Save | Name |
+| 9 WARP | Warp | Shape | Morph |
+| 10 WARP WIDE | W Freq | W Drive | Width |
+| 11 FILTER | Reso | Env Amt | Env Vel |
+| 12 FILTER ENV | F Attack | F Decay | F Sustain |
+| 13 FILTER MORE | F Release | Key Track | F Trig |
+| 14 PITCH DROP | Drop | Drop Time | Sub |
+| 15 REESE | Voices | Drift | Filter |
+| 16 AMP | Attack | Decay | Sustain |
+| 17 AMP 2 | Release | Velocity | Volume |
+| 18 PLAY | Glide | Play | Bend |
+| 19 PRESET | Preset | Octave | Fine |
+| 20 MY PRESETS | My Preset | Load/Save | Name |
 
 - **Mode**: SUB, REESE, SUB+RS, HOOVER, as on the synths. In REESE mode **Blend** is the engine's tone control.
 - **Drop** and **Drop Time** are the engine's pitch drop (808 thuds and glides).
 - **Play**: MONO retriggers every note. LEGATO glides between overlapping notes without retriggering.
 - **Velocity** sets how much playing harder raises the level and opens the filter. Pitch bend, sustain pedal and all-notes-off are supported.
-- The output is mono (left and right identical) and can't go over full scale.
+- The output is mono (left and right identical) until you turn up **Width**, and can't go over full scale.
 
 **Engine**: the fuller NTS-1 mkII version, with the clean band-limited saws from the `bandlimited-osc` branch (`engine/rollers.h`). Reworked for the MPC in v0.4.0 (see above). The NTS-1 and microKORG 2 units don't use this copy and are unchanged. Envelopes, filter, glide and presets are in `shared/sxl_synth.h`, the same file for Rollers and Hoover.
 
@@ -48,13 +50,22 @@ Install steps: [INSTALL.txt](INSTALL.txt) (also in the zip). The package has the
 
 **Sub Pitch** and **Top Pitch** move the sub and the saws up to two octaves from the note, each on its own; **Top Fine** is in cents. They work in SUB+RS and HOOVER. REESE has only the top, SUB only the sub. Octave, Fine, bend, glide and Drop still move both. SUB PIT and TOP PIT are in the MATRIX: send an LFO to TOP PIT and the reese bends while the sub stays put. At 0 nothing changes.
 
+## Warp and Width, on the top only (new in v0.8.0)
+
+Both leave the sub clean, mono and in the middle. At 0 they do nothing, so presets and projects sound as they did.
+
+- **Warp** is the morphing filter from our Warp effect, after the synth's own filter and before Squash. **Shape** picks TALK, ACID, RIP, COMB, PHASE, METAL, MELT or TWIST; **Morph** slides through it; **W Freq** moves it up or down two octaves; **W Drive** distorts into it. It matches the level going in, so peaks don't jump out.
+- **Width** spreads the top left and right. In mono the spread part cancels and you hear exactly the sound you had before. At full Volume with Squash up there is little room left, so it narrows: turn Volume down for the widest sound.
+- MORPH, W FREQ and WIDTH are in the MATRIX. MORPH and W FREQ need Warp turned up. Morph can be recorded on MOTION like any knob.
+- In REESE mode there is no separate sub, so everything below 100 Hz goes round the warp instead. SUB mode has no top: neither does anything.
+
 ## Filter envelope
 
 F Attack, F Decay, F Sustain and F Release shape it; **Env Amt** is how far it moves the filter, up or down. **Env Vel** is how much playing harder opens it. **Key Track** makes the filter follow the note. **F Trig**: AS PLAY restarts it with each new note, EVERY also on overlapping LEGATO notes. FILT ENV in the MATRIX sends the same envelope anywhere else.
 
 ## Your own presets
 
-On page 18 pick a slot, U1 to U16, choose a **Name** then turn **Load/Save** right, to SAVE, and leave it there until it says SAVED. The whole sound is kept: every knob, the LFOs, the drawing, the matrix and any recorded moves. AUTO names it after the preset you started from.
+On page 20 pick a slot, U1 to U16, choose a **Name** then turn **Load/Save** right, to SAVE, and leave it there until it says SAVED. The whole sound is kept: every knob, the LFOs, the drawing, the matrix and any recorded moves. AUTO names it after the preset you started from.
 
 Load them on the Preset knob, where they follow the factory ones, or on this page by turning Load/Save left. That also puts back a preset you have changed. An empty slot changes nothing. Each is a file in the plugin's `data` folder on the card, so every project has them.
 
@@ -89,12 +100,12 @@ Slots are files in the plugin's `data` folder on the card, so every project has 
 
 | Page | K1 | K2 | K3 |
 |---|---|---|---|
-| 19 LFO 1, 20 LFO 2 | Shape | Rate | Run |
-| 21 LFO EXTRA | L1 Phase | L2 Phase | Fade In |
-| 22 DRAW | Step | Level | Pen |
-| 23 DRAW SHAPE | Template | Steps | Smooth |
-| 24 DRAW SPEED | D Rate | D Run | D Phase |
-| 25-30 MATRIX 1-6 | Source | Dest | Amount |
+| 21 LFO 1, 22 LFO 2 | Shape | Rate | Run |
+| 23 LFO EXTRA | L1 Phase | L2 Phase | Fade In |
+| 24 DRAW | Step | Level | Pen |
+| 25 DRAW SHAPE | Template | Steps | Smooth |
+| 26 DRAW SPEED | D Rate | D Run | D Phase |
+| 27-32 MATRIX 1-6 | Source | Dest | Amount |
 
 Nothing moves until a MATRIX page has a source, a destination and an amount. Presets 17-24 are set up already.
 
@@ -113,7 +124,7 @@ Nothing moves until a MATRIX page has a source, a destination and an amount. Pre
 - **Shapes**: SINE, TRI, SAW UP, SAW DOWN, SQUARE, S+H, RANDOM (smooth), PLUCK.
 - **Drawing**: Step picks one of up to 32 steps, Level sets it. With **Pen** on DRAW, turning Step paints the current Level into every step it passes. Or start from a Template and change it. Smooth slides between steps.
 - **Sources**: LFO 1, LFO 2, DRAWN, FILT ENV, AMP ENV, VELOCITY, KEY, WHEEL, PRESSURE, RANDOM (new for each note).
-- **Destinations**: CUTOFF, RESO, PITCH, VOLUME, the three LFO speeds (not in SYNC, which keeps to the beat), BLEND, DETUNE, DRIVE, CRUNCH.
+- **Destinations**: CUTOFF, RESO, PITCH, VOLUME, the three LFO speeds (not in SYNC, which keeps to the beat), BLEND, DETUNE, DRIVE, CRUNCH, BITE, GROWL, SUB LEV, SUB PIT, TOP PIT, MORPH, W FREQ, WIDTH.
 - In LEGATO, overlapping notes don't restart anything.
 - Projects saved with earlier versions sound the same.
 
@@ -124,17 +135,19 @@ Save your project first.
 - [ ] **Loads** in SXL's instrument selector.
 - [ ] **Screen**: three big controls a page. Do K1, K2 and K3 move the three shown? Then CHOP + B1 for the plain pages: same three per page?
 - [ ] **Tuning** against a sample you know is in tune.
-- [ ] **Presets**: step through all 32 (page 17, K1). Similar loudness, no clicks between them.
+- [ ] **Presets**: step through all 32 (page 19, K1). Similar loudness, no clicks between them.
 - [ ] **Sub stays clean**: mode SUB+RS, Drive and Crunch at 100: the top gets filthy, the sub doesn't.
 - [ ] **No stuck notes**: play fast overlapping pads, then let go of everything.
 - [ ] **Rough ones**: presets 25-32. Turn Drive, Crunch and Squash end to end: enough at the top, and does the sub hold?
+- [ ] **Warp**: SUB+RS, Warp 75, each Shape, turn Morph slowly: no clicks, and does the sub stay solid?
+- [ ] **Width**: turn it to 100 on headphones: wide top, sub in the middle? Then listen in mono.
 - [ ] **Filter envelope**: Env Amt up, F Attack up: does each note open slowly?
 - [ ] **LFO**: preset Wobble 1/8, then Slow Sweep with the song playing: in time?
-- [ ] **Drawing**: preset Drawn Growl, page 22: is the drawing shown? Pen DRAW, turn Step: does it paint?
+- [ ] **Drawing**: preset Drawn Growl, page 24: is the drawing shown? Pen DRAW, turn Step: does it paint?
 - [ ] **Own presets**: save one, restart SXL: is it still there, and does it sound the same?
 - [ ] **LISTEN**: record a few takes of Cutoff in a row, SAVE to slot 1, restart SXL: is slot 1 still there?
 - [ ] **Recording**: Length 2 BARS, Rec ARM, song playing, move Cutoff on page 1: does it loop in time? Then save and reload.
-- [ ] **29 pages**: can you reach MATRIX 6?
+- [ ] **32 pages**: can you reach MATRIX 6?
 - [ ] **CPU**: a full pattern with the busiest preset: no crackles.
 - [ ] **Save and reload** the project: an edited sound comes back as you left it.
 
